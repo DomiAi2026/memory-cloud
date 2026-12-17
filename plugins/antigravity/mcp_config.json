@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/scripts/memory-cloud-mcp.sh"],
+      "tools": {
+        "MemoryCloud_recall": {
+          "eager": true
+        },
+        "MemoryCloud_write": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "memory-cloud",
+  "displayName": "Memory Cloud",
+  "version": "0.15.0",
+  "description": "Connect Google Antigravity to Memory Cloud for cross-app persistent memory: automatic pre-reply recall, eager MCP search and explicit memory writes, and sub-second session sync notifications.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Recall my preferences, past architecture decisions, and conventions for this project",
+    "What was I working on recently across my other AI coding apps?",
+    "Remember that in this repository we prefer concise, test-backed changes without unnecessary dependencies"
+  ],
+  "author": {
+    "name": "Memory Cloud",
+    "url": "https://github.com/DomiAi2026/memory-cloud"
+  },
+  "homepage": "https://github.com/DomiAi2026/memory-cloud#readme",
+  "repository": "https://github.com/DomiAi2026/memory-cloud"
+}

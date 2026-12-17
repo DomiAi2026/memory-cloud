@@ -1,0 +1,15 @@
+Memory Cloud Client & Connectors
+Copyright 2026 Memory Cloud Contributors
+
+Includes upstream portions derived from:
+One Memory / Hy-Memory
+Copyright 2026 Tencent
+
+License scope:
+The Apache License, Version 2.0 in `LICENSE` applies solely to the open-source
+client, CLI, MCP server, and connector code distributed in this repository.
+It does not cover the closed-source hosted cloud service at
+https://www.memcloud.app.
+
+This product includes software developed by third parties.
+See THIRD_PARTY_NOTICES.md for attribution and license details.

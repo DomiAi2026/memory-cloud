@@ -1,0 +1,44 @@
+{
+  "name": "memory-cloud-client",
+  "version": "0.15.0",
+  "release": {
+    "build_number": 62,
+    "macos_min_version": "13.0",
+    "app_update": "manual",
+    "runtime_manifest_schema": 1,
+    "cli_protocol": 1,
+    "cli_supported_runtime_protocol": {
+      "min": 1,
+      "max": 1
+    },
+    "runtime_protocol": 1,
+    "runtime_supported_cli_protocol": {
+      "min": 1,
+      "max": 1
+    }
+  },
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DomiAi2026/memory-cloud.git",
+    "directory": "memhub"
+  },
+  "homepage": "https://www.memcloud.app",
+  "bugs": {
+    "url": "https://github.com/DomiAi2026/memory-cloud/issues"
+  },
+  "packageManager": "pnpm@11.24.0+sha512.bd27e345e976dcb0be0b7a1228217b049a817e21b1f355c90dbe7dc46671895a8bc1e6d06c24554505ea93ea0b45f489a27ec1bfbc8de6a9659fca0f16fa0000",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @one-memory/contracts build && pnpm --filter @one-memory/host-bridge build && pnpm --filter @one-memory/runtime-control build && pnpm --filter @one-memory/cli build",
+    "build:mcp": "pnpm --filter @one-memory/contracts build && pnpm --filter @one-memory/host-bridge build",
+    "mcp:start": "node packages/host-bridge/dist/mcp.cjs",
+    "typecheck": "pnpm -r typecheck",
+    "test": "node scripts/run-tests-isolated.mjs workspace"
+  },
+  "devDependencies": {
+    "tar": "7.5.22"
+  }
+}

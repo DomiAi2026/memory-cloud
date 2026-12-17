@@ -1,0 +1,52 @@
+{
+  "name": "@one-memory/cli",
+  "version": "0.15.0",
+  "description": "Memory Cloud bootstrap CLI for installing and managing the local-first shared memory runtime",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DomiAi2026/memory-cloud.git",
+    "directory": "memhub/apps/cli"
+  },
+  "homepage": "https://github.com/DomiAi2026/memory-cloud#readme",
+  "bugs": {
+    "url": "https://github.com/DomiAi2026/memory-cloud/issues"
+  },
+  "keywords": [
+    "memory-cloud",
+    "memcloud",
+    "memory",
+    "ai",
+    "cli"
+  ],
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "bin": {
+    "memcloud": "dist/memcloud.cjs"
+  },
+  "scripts": {
+    "build": "tsup",
+    "pack:publish": "tsup && node scripts/prepare-publish-manifest.mjs && node -e \"const fs=require('node:fs'),path=require('node:path');fs.mkdirSync('dist-publish/dist',{recursive:true});fs.mkdirSync('dist-publish/scripts',{recursive:true});fs.mkdirSync('dist-cli',{recursive:true});fs.copyFileSync('dist/memcloud.cjs','dist-publish/dist/memcloud.cjs');for(const f of fs.readdirSync('scripts')){if(f.endsWith('.mjs'))fs.copyFileSync(path.join('scripts',f),path.join('dist-publish/scripts',f));}\" && npm --prefix dist-publish pack --pack-destination ../dist-cli",
+    "typecheck": "tsc --noEmit --pretty false",
+    "test": "node ../../scripts/assert-test-isolation.mjs && tsup && vitest run"
+  },
+  "dependencies": {
+    "@one-memory/contracts": "workspace:*",
+    "@one-memory/operations": "workspace:*",
+    "@one-memory/runtime-control": "workspace:*",
+    "axios": "^1.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.0",
+    "tsup": "^8.5.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.11"
+  }
+}

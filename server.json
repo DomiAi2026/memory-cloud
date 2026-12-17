@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.memcloud/memory-cloud",
+  "title": "Memory Cloud",
+  "description": "Shared cloud memory across PCs, AI coding tools, and sessions via MemoryCloud_recall and MemoryCloud_write.",
+  "websiteUrl": "https://www.memcloud.app",
+  "repository": {
+    "url": "https://github.com/DomiAi2026/memory-cloud",
+    "source": "github"
+  },
+  "version": "0.15.0"
+}

@@ -1,0 +1,11 @@
+packages:
+  - apps/cli
+  - packages/contracts
+  - packages/host-bridge
+  - packages/operations
+  - packages/runtime-control
+
+allowBuilds:
+  esbuild: true
+
+disallowWorkspaceCycles: true
