@@ -10,7 +10,7 @@
 
 ---
 
-Memory Cloud gives your AI coding and workspace tools a single evolving memory layer across computers, agents, and sessions:
+Memory Cloud gives your AI Agents a single evolving memory layer across computers, Agents, and sessions:
 
 1. **Multiple PCs** — Save a project convention on your work computer and recall it automatically on your home Mac.
 2. **Multiple AIs** — Agree on an API contract in Codex or Claude Code, then continue in Cursor, Antigravity, or OpenCode without repeating context.
@@ -24,7 +24,7 @@ This public repository (`DomiAi2026/memory-cloud`) publishes the **auditable cli
 
 ### Path 1 — Full Cross-AI Auto-Sync (Recommended)
 
-Install the Memory Cloud connector on your machine, verify SHA-256 checksums, sign in via browser device authorization, and connect detected AI clients automatically:
+Install the Memory Cloud connector on your machine, verify SHA-256 checksums, sign in via browser device authorization, and connect detected AI Agents automatically:
 
 **macOS / Linux:**
 
@@ -90,9 +90,9 @@ See [docs/mcp-clients.md](docs/mcp-clients.md) for ready-to-paste client configs
 
 ---
 
-## Supported AI Clients (11 Integrations)
+## Supported AI Agents (11 Integrations)
 
-| Client | Wiring Mode | Official Plugin / Docs |
+| Agent | Wiring Mode | Official Plugin / Docs |
 |---|---|---|
 | **Claude Code** | Stdio MCP + Skill + `UserPromptSubmit` / `Stop` / `SubagentStop` hooks | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Cursor** | Stdio MCP + Skill + `beforeSubmitPrompt` / `afterAgentResponse` hooks | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
@@ -120,7 +120,7 @@ We publish this repository so developers can inspect the exact local behavior be
    - Standalone host plugins: `plugins/antigravity/`, `plugins/hermes/`
 2. **Prebuilt Background Sync Engine in the Full One-Line Installer (Phase 1)**:
    - The full connector bundle installed by `https://www.memcloud.app/install.sh` / `install.ps1` still includes a precompiled background local session sync engine for automatic cross-app session ingestion.
-   - Its exact allowlisted directories, confidential folder exclusions (`memcloud exclude add` / `.memcloudignore`), credential storage (`0600` file / OS keychain, never inside AI host configs), and zero-background-collection guarantees are documented in [docs/SECURITY_WHITEPAPER.md](docs/SECURITY_WHITEPAPER.md).
+   - Its exact allowlisted directories, confidential folder exclusions (`memcloud sync exclude` / `.memcloudignore`), credential storage (`0600` file / OS keychain, never inside AI host configs), and zero-background-collection guarantees are documented in [docs/SECURITY_WHITEPAPER.md](docs/SECURITY_WHITEPAPER.md).
 3. **Download Integrity Verification**:
    - The installer verifies every downloaded archive with **SHA-256 checksums** and multi-source fallback. Cross-platform OS code signing and notarization are not yet claimed as active.
 4. **Phase 2 Roadmap**:

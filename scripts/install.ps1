@@ -332,7 +332,7 @@ function Resolve-CandidateManifestUrls {
     } catch {
     }
   }
-  return ,$candidates.ToArray()
+  return $candidates.ToArray()
 }
 
 function Test-BakedUrls {

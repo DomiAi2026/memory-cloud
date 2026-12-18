@@ -11,7 +11,7 @@ This document details what Memory Cloud's local connector reads on your workstat
 ### Auditable Open-Source Thin Client (in this repository)
 - **Installer Templates**: `scripts/install.sh`, `scripts/install.ps1`
 - **Pure-Cloud MCP Server**: `memhub/packages/host-bridge/src/mcp*.ts` (stdio JSON-RPC exposing `MemoryCloud_recall` and `MemoryCloud_write`)
-- **CLI & Device Auth**: `memhub/apps/cli/` (`memcloud login`, `whoami`, `logout`, `connect`, `exclude`, `status`, `doctor`, `uninstall`, `delete-data`)
+- **CLI & Device Auth**: `memhub/apps/cli/` (`memcloud login`, `whoami`, `logout`, `connect`, `sync exclude`, `status`, `doctor`, `uninstall`, `delete-data`)
 - **Host Wiring & Path Exclusion Logic**: `memhub/packages/host-bridge/` & `memhub/packages/runtime-control/`
 - **Standalone Plugins**: `plugins/antigravity/` & `plugins/hermes/`
 
@@ -26,7 +26,7 @@ This document details what Memory Cloud's local connector reads on your workstat
 
 ## 2. Zero Background Collection Commitment
 
-Memory Cloud and the `memcloud` connector read **only** conversation logs from AI coding/workspace tools you explicitly authorize. We never capture or request OS permissions for:
+Memory Cloud and the `memcloud` connector read **only** conversation logs from AI Agents you explicitly authorize. We never capture or request OS permissions for:
 
 - Screenshots, screen recordings, or display buffers
 - OS Accessibility trees (`AXTree` / `AXUIElement`) or active-window tracking
@@ -69,9 +69,9 @@ Confidential folders can be blocked locally **before** any session or workspace 
 
 1. **Global Exclusion List (`~/.memcloud-data/sync-excludes.json`)**:
    ```sh
-   memcloud exclude add /path/to/confidential-repo
-   memcloud exclude list
-   memcloud exclude remove /path/to/confidential-repo
+   memcloud sync exclude /path/to/confidential-repo
+   memcloud sync excludes
+   memcloud sync unexclude /path/to/confidential-repo
    ```
    - Matches both logical path and symlink-resolved `realpath`, covering the directory and all descendants.
 2. **Per-Directory Marker File (`.memcloudignore`)**:
@@ -86,7 +86,7 @@ Confidential folders can be blocked locally **before** any session or workspace 
 ## 5. Credential Storage & Transport Security
 
 ### Local Credential Isolation
-Device tokens are **never** written into third-party AI client config files (such as `~/.claude.json`, `~/.cursor/mcp.json`, or `~/.codex/config.toml`). They are origin-bound (`base_url` matched) and stored using:
+Device tokens are **never** written into third-party AI Agent config files (such as `~/.claude.json`, `~/.cursor/mcp.json`, or `~/.codex/config.toml`). They are origin-bound (`base_url` matched) and stored using:
 
 | Backend | Location & Protection | Recommended For |
 |---|---|---|

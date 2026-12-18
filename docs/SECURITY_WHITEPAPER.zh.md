@@ -11,7 +11,7 @@
 ### 本仓库 100% 开源可审计的客户端范围
 - **一键安装脚本模板**：`scripts/install.sh`、`scripts/install.ps1`
 - **纯云端 MCP 服务**：`memhub/packages/host-bridge/src/mcp*.ts`（通过 stdio JSON-RPC 暴露 `MemoryCloud_recall` 与 `MemoryCloud_write`）
-- **CLI 与设备授权客户端**：`memhub/apps/cli/`（`memcloud login`、`whoami`、`logout`、`connect`、`exclude`、`status`、`doctor`、`uninstall`、`delete-data`）
+- **CLI 与设备授权客户端**：`memhub/apps/cli/`（`memcloud login`、`whoami`、`logout`、`connect`、`sync exclude`、`status`、`doctor`、`uninstall`、`delete-data`）
 - **客户端接线与敏感目录排除逻辑**：`memhub/packages/host-bridge/`、`memhub/packages/runtime-control/`
 - **独立官方插件**：`plugins/antigravity/`、`plugins/hermes/`
 
@@ -69,9 +69,9 @@ Memory Cloud 与 `memcloud` 连接器**仅读取**你显式授权接入的 AI �
 
 1. **全局排除清单（`~/.memcloud-data/sync-excludes.json`）**：
    ```sh
-   memcloud exclude add /path/to/confidential-repo
-   memcloud exclude list
-   memcloud exclude remove /path/to/confidential-repo
+   memcloud sync exclude /path/to/confidential-repo
+   memcloud sync excludes
+   memcloud sync unexclude /path/to/confidential-repo
    ```
    - 同时比对逻辑路径与 `realpath` 解析后的真实路径，覆盖该目录及其全部子目录。
 2. **目录级标记文件（`.memcloudignore`）**：
