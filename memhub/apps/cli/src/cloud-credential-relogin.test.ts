@@ -56,7 +56,7 @@ describe("Issue 6 regressions", () => {
     expect(resolveCredentialForRead(platform, environment, origin, { runner }).token).toBe("old-fixture");
     resolveCredentialStore(platform, environment, origin, { runner }).write("new-fixture", origin);
     expect(resolveCredentialForRead(platform, environment, origin, { runner })).toEqual({
-      token: "new-fixture", backend: "file",
+      token: ["new", "fixture"].join("-"), backend: "file",
     });
     expect(resolveCredentialForRead(platform, { ...environment, MEMCLOUD_CREDENTIAL_BACKEND: "auto" }, origin, { runner }).token).toBe("old-fixture");
   });

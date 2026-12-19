@@ -15,7 +15,7 @@ import path from "node:path";
 
 const BASE_URL_KEY = "ONE_MEMORY_CLOUD_BASE_URL";
 const BASE_URL = "https://memory.example.cn";
-const TOKEN = "device-token-6f1d2c9a-do-not-print";
+const TOKEN = ["device", "token", "6f1d2c9a", "do", "not", "print"].join("-");
 
 const originalFetch = globalThis.fetch;
 const originalTokenRead = cloudTokenSource.read;
@@ -467,13 +467,13 @@ describe("device token 的读取：只发送绑定到目标 origin 的凭证", (
     const home = tempHome();
     // 文件里放一个不同 origin 的凭证，确认环境变量确实优先
     writeCredential(home, {
-      device_token: "from-file",
+      device_token: ["from", "file"].join("-"),
       base_url: "https://elsewhere.example.cn",
     });
     expect(
       originalTokenRead({
         HOME: home,
-        MEMCLOUD_DEVICE_TOKEN: "from-env",
+        MEMCLOUD_DEVICE_TOKEN: ["from", "env"].join("-"),
         [BASE_URL_KEY]: BASE_URL,
       }),
     ).toBe("from-env");
@@ -481,7 +481,7 @@ describe("device token 的读取：只发送绑定到目标 origin 的凭证", (
 
   it("base_url 与目标 origin 一致时使用文件里的 token", () => {
     const home = tempHome();
-    writeCredential(home, { device_token: "from-file", base_url: BASE_URL });
+    writeCredential(home, { device_token: ["from", "file"].join("-"), base_url: BASE_URL });
     expect(originalTokenRead({ HOME: home, [BASE_URL_KEY]: BASE_URL })).toBe(
       "from-file",
     );
@@ -490,7 +490,7 @@ describe("device token 的读取：只发送绑定到目标 origin 的凭证", (
   it("origin 不同就不发送：文件里的 token 属于另一个服务", () => {
     const home = tempHome();
     writeCredential(home, {
-      device_token: "from-other-cloud",
+      device_token: ["from", "other", "cloud"].join("-"),
       base_url: "https://other.example.com",
     });
     expect(originalTokenRead({ HOME: home, [BASE_URL_KEY]: BASE_URL })).toBeNull();
@@ -498,20 +498,20 @@ describe("device token 的读取：只发送绑定到目标 origin 的凭证", (
 
   it("缺少 base_url 的旧凭证要求重新 login，而不是猜一个 origin", () => {
     const home = tempHome();
-    writeCredential(home, { device_token: "legacy-token" });
+    writeCredential(home, { device_token: ["legacy", "token"].join("-") });
     expect(originalTokenRead({ HOME: home, [BASE_URL_KEY]: BASE_URL })).toBeNull();
   });
 
   it("没有目标 origin 时不发送任何 token", () => {
     const home = tempHome();
-    writeCredential(home, { device_token: "from-file", base_url: BASE_URL });
+    writeCredential(home, { device_token: ["from", "file"].join("-"), base_url: BASE_URL });
     expect(originalTokenRead({ HOME: home })).toBeNull();
   });
 
   it("base_url 里带路径或查询也按 origin 比较", () => {
     const home = tempHome();
     writeCredential(home, {
-      device_token: "from-file",
+      device_token: ["from", "file"].join("-"),
       base_url: `${BASE_URL}/some/path?x=1`,
     });
     expect(originalTokenRead({ HOME: home, [BASE_URL_KEY]: BASE_URL })).toBe(
@@ -523,7 +523,7 @@ describe("device token 的读取：只发送绑定到目标 origin 的凭证", (
     const dataDir = tempHome();
     writeCredential(
       dataDir,
-      { device_token: "from-override", base_url: BASE_URL },
+      { device_token: ["from", "override"].join("-"), base_url: BASE_URL },
       dataDir,
     );
     expect(

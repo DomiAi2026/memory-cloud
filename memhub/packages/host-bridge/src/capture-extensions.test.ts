@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   ncodeExtension,
@@ -44,11 +44,31 @@ type Spawn = (
 ) => unknown;
 type Callback = (...args: any[]) => any;
 
-function load(
+const MOCK_REGISTRY_KEY = "__memcloudCaptureExtMocks";
+let loaderDir: string | undefined;
+let loaderSeq = 0;
+
+function getMockRegistry(): Map<string, Record<string, unknown>> {
+  const scope = globalThis as Record<string, unknown>;
+  if (!(scope[MOCK_REGISTRY_KEY] instanceof Map)) {
+    scope[MOCK_REGISTRY_KEY] = new Map<string, Record<string, unknown>>();
+  }
+  return scope[MOCK_REGISTRY_KEY] as Map<string, Record<string, unknown>>;
+}
+
+afterAll(async () => {
+  if (loaderDir) {
+    await rm(loaderDir, { recursive: true, force: true });
+    loaderDir = undefined;
+  }
+  delete (globalThis as Record<string, unknown>)[MOCK_REGISTRY_KEY];
+});
+
+async function load(
   source: string,
   mockRun: Spawn,
   extra: { onUnref?: () => void } = {},
-): Callback {
+): Promise<Callback> {
   const execFile = (
     command: string,
     args: string[],
@@ -103,26 +123,41 @@ function load(
     };
     return child;
   };
-  return new Function(
-    "execFile",
-    "spawn",
-    "spawnSync",
-    source
-      .replace(
-        'import { execFile, spawn, spawnSync } from "node:child_process";',
-        "",
-      )
-      .replace("export default ", "return "),
-  )(execFile, spawn, mockRun) as Callback;
+  if (!loaderDir) {
+    loaderDir = await mkdtemp(path.join(os.tmpdir(), "om-capture-ext-"));
+  }
+  const id = `ext-${++loaderSeq}`;
+  getMockRegistry().set(id, { execFile, spawn, spawnSync: mockRun });
+  const bridgePath = path.join(loaderDir, `${id}-bridge.mjs`);
+  const extPath = path.join(loaderDir, `${id}.mjs`);
+  await writeFile(
+    bridgePath,
+    `const active = globalThis[${JSON.stringify(MOCK_REGISTRY_KEY)}].get(${JSON.stringify(id)});\n` +
+      `export const execFile = (...args) => active.execFile(...args);\n` +
+      `export const spawn = (...args) => active.spawn(...args);\n` +
+      `export const spawnSync = (...args) => active.spawnSync(...args);\n`,
+  );
+  const patchedSource = source.replace(
+    'import { execFile, spawn, spawnSync } from "node:child_process";',
+    `import { execFile, spawn, spawnSync } from ${JSON.stringify(pathToFileURL(bridgePath).href)};`,
+  );
+  if (patchedSource === source) {
+    throw new Error("Expected node:child_process import in extension source");
+  }
+  await writeFile(extPath, patchedSource);
+  const mod = (await import(/* @vite-ignore */ pathToFileURL(extPath).href)) as {
+    default: Callback;
+  };
+  return mod.default;
 }
 
-function extension(
+async function extension(
   source: string,
   mockRun: Spawn,
   extra: { onUnref?: () => void } = {},
 ) {
   const handlers: Record<string, Callback> = {};
-  load(source, mockRun, extra)({
+  (await load(source, mockRun, extra))({
     on: (event: string, callback: Callback) => {
       handlers[event] = callback;
     },
@@ -139,10 +174,10 @@ const ctx = {
 };
 
 describe("native before-agent extensions", () => {
-  it("Pi recalls an ordinary task before returning a hidden native message and notifies sync on turn_end non-blockingly", () => {
+  it("Pi recalls an ordinary task before returning a hidden native message and notifies sync on turn_end non-blockingly", async () => {
     const spawn = vi.fn<Spawn>(() => result());
     const unref = vi.fn();
-    const hooks = extension(piExtension(runtime), spawn, { onUnref: unref });
+    const hooks = await extension(piExtension(runtime), spawn, { onUnref: unref });
     expect(hooks.before_agent_start({ prompt: "继续完成登录页" }, ctx)).toEqual(
       {
         message: {
@@ -180,7 +215,7 @@ describe("native before-agent extensions", () => {
   it("NCode returns systemPrompt asynchronously and notifies sync on turn_end", async () => {
     const spawn = vi.fn<Spawn>(() => result());
     const unref = vi.fn();
-    const hooks = extension(ncodeExtension(runtime), spawn, { onUnref: unref });
+    const hooks = await extension(ncodeExtension(runtime), spawn, { onUnref: unref });
     const nativeCtx = {
       ...ctx,
       sessionManager: { getSessionId: () => "ncode-1" },
@@ -210,7 +245,7 @@ describe("native before-agent extensions", () => {
     "does not reuse old recall results across tasks",
     async (generate) => {
       const queries: string[] = [];
-      const hooks = extension(generate(runtime), (_command, args, options) => {
+      const hooks = await extension(generate(runtime), (_command, args, options) => {
         if (args[0] === "capture") return { status: 0 };
         queries.push(JSON.parse(options.input).prompt);
         return queries.length === 1 ? result() : { status: 0, stdout: "" };
@@ -238,19 +273,19 @@ describe("native before-agent extensions", () => {
     { status: null, error: new Error("timeout") },
     result({ unexpected: "object" }),
     result("x".repeat(48001)),
-  ])("fails open on missing or invalid recall: %j", (response) => {
-    const hooks = extension(piExtension(runtime), () => response);
+  ])("fails open on missing or invalid recall: %j", async (response) => {
+    const hooks = await extension(piExtension(runtime), () => response);
     expect(
       hooks.before_agent_start({ prompt: "Build this" }, ctx),
     ).toBeUndefined();
   });
 
-  it("capture failure still allows recall; blank prompts do not query", () => {
+  it("capture failure still allows recall; blank prompts do not query", async () => {
     const spawn = vi.fn<Spawn>((_command, args) => {
       if (args[0] === "capture") throw new Error("capture offline");
       return result();
     });
-    const hooks = extension(piExtension(runtime), spawn);
+    const hooks = await extension(piExtension(runtime), spawn);
     expect(
       hooks.before_agent_start({ prompt: "Build this" }, ctx),
     ).toBeDefined();
@@ -269,10 +304,10 @@ describe("OpenCode native hooks", () => {
 
   it("injects the current user task before the model, preserves other system context and capture", async () => {
     const spawn = vi.fn<Spawn>(() => result());
-    const hooks = await load(
+    const hooks = await (await load(
       openCodePlugin(runtime),
       spawn,
-    )({ directory: "/opencode-project" });
+    ))({ directory: "/opencode-project" });
     await hooks["chat.message"](
       { sessionID: "oc-1" },
       {
@@ -328,7 +363,7 @@ describe("OpenCode native hooks", () => {
 
   it("replaces the last task, including empty user input, without keeping old injected memory", async () => {
     const spawn = vi.fn<Spawn>(() => result());
-    const hooks = await load(openCodePlugin(runtime), spawn)({});
+    const hooks = await (await load(openCodePlugin(runtime), spawn))({});
     const output = { system: ["Base"] };
     await hooks["chat.message"]({ sessionID: "s" }, user("first"));
     await hooks["experimental.chat.system.transform"](
@@ -365,10 +400,10 @@ describe("OpenCode native hooks", () => {
         },
       ],
     }));
-    const hooks = await load(
+    const hooks = await (await load(
       openCodePlugin(runtime),
       spawn,
-    )({ client: { session: { messages } } });
+    ))({ client: { session: { messages } } });
     await hooks["chat.message"](
       { sessionID: "other" },
       user("unrelated session"),
@@ -391,10 +426,10 @@ describe("OpenCode native hooks", () => {
     const messages = vi.fn(async () => ({
       data: [{ info: { role: "user" }, parts: user("after resume").parts }],
     }));
-    const hooks = await load(
+    const hooks = await (await load(
       openCodePlugin(runtime),
       spawn,
-    )({ client: { session: { messages } } });
+    ))({ client: { session: { messages } } });
     await hooks["chat.message"]({ sessionID: "s" }, user("before idle"));
     await hooks.event({
       event: { type: "session.idle", properties: { sessionID: "s" } },
@@ -416,10 +451,10 @@ describe("OpenCode native hooks", () => {
       const spawn = vi.fn<Spawn>(() => {
         throw new Error("offline");
       });
-      const hooks = await load(
+      const hooks = await (await load(
         openCodePlugin(runtime),
         spawn,
-      )({ client: { session: { messages: () => new Promise(() => {}) } } });
+      ))({ client: { session: { messages: () => new Promise(() => {}) } } });
       const output = { system: ["Base"] };
       const transform = hooks["experimental.chat.system.transform"](
         { sessionID: "s" },
@@ -448,7 +483,7 @@ describe("extension runtime transport", () => {
         const spawn = vi.fn<Spawn>(() => result());
         const source = generate({ ...runtime, cloud });
         if (generate === openCodePlugin) {
-          const hooks = await load(source, spawn)({});
+          const hooks = await (await load(source, spawn))({});
           await hooks["chat.message"](
             { sessionID: "s" },
             {
@@ -461,7 +496,7 @@ describe("extension runtime transport", () => {
             { system: [] },
           );
         } else {
-          await extension(source, spawn).before_agent_start(
+          await (await extension(source, spawn)).before_agent_start(
             { prompt: "task", systemPrompt: "Base" },
             ctx,
           );
@@ -546,7 +581,7 @@ process.stdout.write(JSON.stringify(await handler({ prompt: 'ordinary task', sys
 
   it("caches OpenCode turn recall across repeated system.transform calls for the same prompt", async () => {
     const mockRun = vi.fn<Spawn>(() => result());
-    const hooks = await load(openCodePlugin(runtime), mockRun)({
+    const hooks = await (await load(openCodePlugin(runtime), mockRun))({
       directory: "/opencode-project",
     });
     await hooks["chat.message"](

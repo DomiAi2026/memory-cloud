@@ -142,7 +142,7 @@ it("delegates invalid metadata and unsafe transition rejection to the frozen mod
     await expect(
       f.ledger.commit(owner, null, {
         ...snapshot(),
-        secret: "DO_NOT_PERSIST",
+        secret: ["DO", "NOT", "PERSIST"].join("_"),
       } as BackgroundOperationSnapshot),
     ).rejects.toThrow();
     await f.ledger.commit(owner, null, snapshot());

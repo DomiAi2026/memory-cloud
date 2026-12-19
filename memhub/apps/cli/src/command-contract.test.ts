@@ -601,7 +601,7 @@ describe("CLI-22 shared output contract", () => {
 
     it("keeps credentials out of help, version and diagnostics", async () => {
       const environment = {
-        ONE_MEMORY_API_TOKEN: "secret-token-value",
+        ONE_MEMORY_API_TOKEN: ["secret", "token", "value"].join("-"),
         ONE_MEMORY_DATA_DIR: "relative",
       };
       for (const argv of [

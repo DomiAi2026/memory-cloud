@@ -1,7 +1,7 @@
 {
   "name": "memory-cloud",
   "displayName": "Memory Cloud",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Connect Google Antigravity to Memory Cloud for cross-app persistent memory: automatic pre-reply recall, eager MCP search and explicit memory writes, and sub-second session sync notifications.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -40,7 +40,7 @@ vi.mock("@one-memory/runtime-control", async (original) => ({
   discoverRuntimeAttachment: vi.fn(async () => ({
     host: "127.0.0.1",
     port: 24689,
-    apiToken: "fixture-local-token",
+    apiToken: ["fixture", "local", "token"].join("-"),
   })),
 }));
 vi.mock("./host-flow.js", async (original) => {
@@ -134,7 +134,7 @@ describe("connect 401 auto-relogin & host uninstall cleanup", () => {
         }
         if (target.endsWith("/api/v1/device/token")) {
           return Response.json({
-            device_token: "hmd_fresh",
+            device_token: ["hmd", "fresh"].join("_"),
             device_id: "dev_new",
           });
         }

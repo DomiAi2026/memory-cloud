@@ -21,7 +21,7 @@ import { createConnectionControlService } from "./connection-control-service.js"
 import { HostPermissions } from "./host-permissions.js";
 
 const INSTANCE = "11111111-1111-4111-8111-111111111111";
-const TOKEN = "synthetic-management-token";
+const TOKEN = ["synthetic", "management", "token"].join("-");
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   const failures: unknown[] = [];

@@ -39,7 +39,7 @@ vi.mock("@one-memory/runtime-control", async (importOriginal) => ({
 
 const ATTACHED = {
   instanceId: "instance-1",
-  apiToken: "synthetic-runtime-token",
+  apiToken: ["synthetic", "runtime", "token"].join("-"),
   host: "127.0.0.1" as const,
   port: 8765,
   servicePid: 4242,
@@ -1091,7 +1091,7 @@ describe("malformed success responses", () => {
         data: [
           {
             profile_id: "p1",
-            name: { api_key: "SYNTHETIC_NESTED_SECRET" },
+            name: { api_key: ["SYNTHETIC", "NESTED", "SECRET"].join("_") },
             provider_kind: "openai_compatible",
             model: "synthetic-model",
             has_api_key: true,

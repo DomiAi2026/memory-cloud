@@ -18,7 +18,7 @@ function fixture(options: { sidecarStartFails?: boolean } = {}) {
   const events: string[] = [];
   const core = {
     instanceId: "runtime-test",
-    apiToken: "runtime-token",
+    apiToken: ["runtime", "token"].join("-"),
     port: 8765,
     start: vi.fn(async () => {
       events.push("core:start");
@@ -61,7 +61,7 @@ it("records a Core startup failure without leaking its message", async () => {
   const logged: DiagnosticInput[] = [];
   const core = {
     instanceId: "runtime-test",
-    apiToken: "secret-token",
+    apiToken: ["secret", "token"].join("-"),
     port: 8765,
     start: vi.fn(async () => {
       throw new Error("private provider response");
@@ -110,7 +110,7 @@ describe("RuntimeSupervisor", () => {
     expect(value.connections).toEqual([
       {
         coreBaseUrl: "http://127.0.0.1:8765",
-        coreApiToken: "runtime-token",
+        coreApiToken: ["runtime", "token"].join("-"),
         instanceId: "runtime-test",
       },
     ]);

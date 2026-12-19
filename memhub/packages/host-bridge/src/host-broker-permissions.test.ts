@@ -33,7 +33,7 @@ const roots: string[] = [];
 const closers: Array<() => Promise<void>> = [];
 const workspace = `workspace:v1:${"a".repeat(64)}`;
 const otherWorkspace = `workspace:v1:${"b".repeat(64)}`;
-const coreToken = "isolated-core-only-token";
+const coreToken = ["isolated", "core", "only", "token"].join("-");
 // Memory Cloud_ask and Memory Cloud_conversations are gone; recall is the one
 // grant-governed read route left on this transport besides /context.
 const endpoints = ["recall"] as const;

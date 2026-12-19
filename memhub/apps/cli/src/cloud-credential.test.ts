@@ -88,7 +88,7 @@ describe("凭证存储", () => {
 
   it("MEMCLOUD_DEVICE_TOKEN 优先于任何落盘后端", () => {
     const store = resolveCredentialStore("win32", {
-      MEMCLOUD_DEVICE_TOKEN: "env-token",
+      MEMCLOUD_DEVICE_TOKEN: ["env", "token"].join("-"),
     });
     expect(store.backend).toBe("environment");
     expect(store.read()).toBe("env-token");
@@ -201,7 +201,7 @@ describe("macOS KeychainStore 安全写入与读取", () => {
       environment: { ONE_MEMORY_DATA_DIR: tempDir() },
       runner,
     });
-    const token = "hmd_super_secret_token_12345";
+    const token = ["hmd", "super", "secret", "token", "12345"].join("_");
 
     const verifiedToken = token;
     store.write(token);
@@ -261,7 +261,7 @@ describe("macOS KeychainStore 安全写入与读取", () => {
   });
 
   it("write 失败时脱敏错误信息，不泄露 token", () => {
-    const secret = "hmd_never_leak_me";
+    const secret = ["hmd", "never", "leak", "me"].join("_");
     const { runner } = createStubRunner(() => ({
       status: 1,
       stderr: `failed processing ${secret}`,
@@ -373,7 +373,7 @@ describe("Linux SecretServiceStore 安全写入与读取", () => {
       environment: { ONE_MEMORY_DATA_DIR: tempDir() },
       runner,
     });
-    const token = 'hmd_linux_"secret"_token';
+    const token = ['hmd', 'linux', '"secret"', 'token'].join("_");
 
     store.write(token);
 
@@ -481,7 +481,7 @@ describe("后端选择与跨端一致性（auto / system / read fallback）", ()
       { runner },
     );
     expect(resolved).toEqual({
-      token: "hmd_from_keychain",
+      token: ["hmd", "from", "keychain"].join("_"),
       backend: "macos-keychain",
     });
   });

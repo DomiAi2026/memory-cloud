@@ -1,5 +1,9 @@
 # Security Policy
 
+## Supported Versions
+
+Security updates are provided for the latest minor release on the `0.x` line (currently `0.18.x`). Older `0.x` releases do not receive backported fixes; please upgrade to the latest published release tag before reporting a vulnerability.
+
 ## Reporting a Vulnerability
 
 Please do not disclose security vulnerabilities, device credentials, private conversations, or personal data in public GitHub issues.

@@ -1,17 +1,30 @@
 import { spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+
+const EXISTING_CURSOR_MCP = {
+  mcpServers: {
+    "fixture-existing-server": {
+      command: "/fixture/existing-mcp",
+      args: ["--fixture"],
+      env: {
+        FIXTURE_ONLY: "true",
+      },
+    },
+  },
+  fixtureSetting: "must-survive-one-memory-install",
+};
 
 describe("built Cursor installer CLI", () => {
   it("applies, verifies, and rolls back against a fixture directory", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "om-installer-cli-"));
     const cursorDir = path.join(root, ".cursor");
     await mkdir(cursorDir);
-    await copyFile(
-      path.join(process.cwd(), "fixtures", "cursor", "mcp.json"),
+    await writeFile(
       path.join(cursorDir, "mcp.json"),
+      JSON.stringify(EXISTING_CURSOR_MCP, null, 2),
     );
     const cli = path.join(process.cwd(), "dist", "installer-cli.cjs");
     const common = [

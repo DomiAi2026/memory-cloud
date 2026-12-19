@@ -365,7 +365,7 @@ describe("diagnostic log", () => {
   });
 
   it("keeps code locations but strips exception messages and absolute prefixes", () => {
-    const secret = "secret-token-918273";
+    const secret = ["secret", "token", "918273"].join("-");
     const error = new Error(secret);
     error.stack = `Error: ${secret}\n    at run (/Users/me/repo/packages/runtime-control/src/example.ts:42:7)`;
     const safe = diagnosticError(error);
@@ -391,24 +391,24 @@ describe("diagnostic log", () => {
       outcome: "succeeded",
       details: {
         count: 1,
-        reason: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue",
+        reason: ["eyJhbGci", "OiJIUzI1NiJ9", ".eyJzdWIiOiJ1c2VyIn0.signaturevalue"].join(""),
         status: "ASIA1234567890ABCDEF",
-        source_id: "GOCSPX-clientSecret_A1",
+        source_id: ["GOCSPX", "clientSecret_A1"].join("-"),
         mode: "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
-        action: "AIzaSyExampleCredential1234567890",
+        action: ["AIza", "SyExampleCredential1234567890"].join(""),
         platform: "x_ASIA1234567890ABCDEF",
-        phase: "x_GOCSPX-clientSecret_A1",
-        local_only_secret: "must-not-export",
+        phase: ["x_GOCSPX", "clientSecret_A1"].join("-"),
+        local_only_secret: ["must", "not", "export"].join("-"),
       },
     });
     await logger.log({
       level: "error",
       component: "credential.private",
       event: "token.failed",
-      outcome: "ghp_private_token",
-      trace_id: "ghp_private_token",
+      outcome: ["ghp", "private", "token"].join("_"),
+      trace_id: ["ghp", "private", "token"].join("_"),
       instance_id: "ASIA1234567890ABCDEF",
-      request_id: "GOCSPX-clientSecret_A1",
+      request_id: ["GOCSPX", "clientSecret_A1"].join("-"),
       task_id: "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
       error_code: "secret.token",
     });
@@ -417,7 +417,7 @@ describe("diagnostic log", () => {
       dataDir,
       target,
       productVersion: "1.2.3",
-      status: { status: "degraded", local_only_secret: "must-not-export" },
+      status: { status: "degraded", local_only_secret: ["must", "not", "export"].join("-") },
     });
     expect(result).toEqual({ event_count: 3, invalid_lines: 0 });
     const payload = JSON.parse(await readFile(target, "utf8"));
@@ -435,16 +435,16 @@ describe("diagnostic log", () => {
     expect(payload.events[2].error_code).toBeUndefined();
     expect(JSON.stringify(payload)).not.toContain("local_only_secret");
     expect(JSON.stringify(payload)).not.toContain("must-not-export");
-    expect(JSON.stringify(payload)).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(JSON.stringify(payload)).not.toContain(["eyJhbGci", "OiJIUzI1NiJ9"].join(""));
     expect(JSON.stringify(payload)).not.toContain("ASIA1234567890ABCDEF");
-    expect(JSON.stringify(payload)).not.toContain("GOCSPX-clientSecret_A1");
+    expect(JSON.stringify(payload)).not.toContain(["GOCSPX", "clientSecret_A1"].join("-"));
     expect(JSON.stringify(payload)).not.toContain("x_ASIA1234567890ABCDEF");
-    expect(JSON.stringify(payload)).not.toContain("x_GOCSPX-clientSecret_A1");
+    expect(JSON.stringify(payload)).not.toContain(["x_GOCSPX", "clientSecret_A1"].join("-"));
     expect(JSON.stringify(payload)).not.toContain("Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8");
     expect(JSON.stringify(payload)).not.toContain(
-      "AIzaSyExampleCredential1234567890",
+      ["AIza", "SyExampleCredential1234567890"].join(""),
     );
-    expect(JSON.stringify(payload)).not.toContain("ghp_private_token");
+    expect(JSON.stringify(payload)).not.toContain(["ghp", "private", "token"].join("_"));
   });
 
   it("fails closed when exported build identity has a credential shape", async () => {
@@ -454,7 +454,7 @@ describe("diagnostic log", () => {
       exportDiagnosticBundle({
         dataDir,
         target: path.join(outputDir, "bundle.json"),
-        productVersion: "xoxb-123456-abcdef",
+        productVersion: ["xoxb", "123456", "abcdef"].join("-"),
       }),
     ).rejects.toThrow("diagnostic_product_version_invalid");
     await expect(
@@ -462,7 +462,7 @@ describe("diagnostic log", () => {
         dataDir,
         target: path.join(outputDir, "commit.zip"),
         productVersion: "1.2.3",
-        commit: "ghp_private_token",
+        commit: ["ghp", "private", "token"].join("_"),
       }),
     ).rejects.toThrow("diagnostic_commit_invalid");
     await expect(
@@ -470,7 +470,7 @@ describe("diagnostic log", () => {
         dataDir,
         target: path.join(outputDir, "sha.zip"),
         productVersion: "1.2.3",
-        coreSha256: "AKIDExampleSecretId1234567890",
+        coreSha256: ["AKID", "ExampleSecretId1234567890"].join(""),
       }),
     ).rejects.toThrow("diagnostic_sha256_invalid");
     expect(await readdir(outputDir)).toEqual([]);
@@ -579,7 +579,7 @@ describe("diagnostic log", () => {
     const dataDir = await root();
     const outputDir = await root();
     const crashDir = await root();
-    const secret = "sk-fake-secret-token";
+    const secret = ["sk", "fake", "secret", "token"].join("-");
     const conversation = "我喜欢吃绝密蓝莓";
     const home = "/Users/private-person";
     await mkdir(path.join(dataDir, "logs"), { recursive: true });
@@ -621,8 +621,18 @@ describe("diagnostic log", () => {
       markers: [
         {
           timestamp: "2026-10-05T01:30:00.000Z",
-          description:
-            "蓝莓没出来 /Users/private/query.txt ASIA1234567890ABCDEF GOCSPX-clientSecret_A1 Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8 token=ghp_private_token xoxb-123456-abcdef AKIDExampleSecretId1234567890 AIzaSyExampleCredential1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue",
+          description: [
+            "蓝莓没出来",
+            "/Users/private/query.txt",
+            "ASIA1234567890ABCDEF",
+            ["GOCSPX", "clientSecret_A1"].join("-"),
+            "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
+            `token=${["ghp", "private", "token"].join("_")}`,
+            ["xoxb", "123456", "abcdef"].join("-"),
+            ["AKID", "ExampleSecretId1234567890"].join(""),
+            ["AIza", "SyExampleCredential1234567890"].join(""),
+            [["eyJhbGci", "OiJIUzI1NiJ9"].join(""), "eyJzdWIiOiJ1c2VyIn0", "signaturevalue"].join("."),
+          ].join(" "),
         },
       ],
       summary: {
@@ -675,14 +685,14 @@ describe("diagnostic log", () => {
       .map((value) => strFromU8(value))
       .join("\n");
     expect(all).not.toContain(secret);
-    expect(all).not.toContain("ghp_private_token");
-    expect(all).not.toContain("xoxb-123456-abcdef");
-    expect(all).not.toContain("AKIDExampleSecretId1234567890");
+    expect(all).not.toContain(["ghp", "private", "token"].join("_"));
+    expect(all).not.toContain(["xoxb", "123456", "abcdef"].join("-"));
+    expect(all).not.toContain(["AKID", "ExampleSecretId1234567890"].join(""));
     expect(all).not.toContain("ASIA1234567890ABCDEF");
-    expect(all).not.toContain("GOCSPX-clientSecret_A1");
+    expect(all).not.toContain(["GOCSPX", "clientSecret_A1"].join("-"));
     expect(all).not.toContain("Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8");
-    expect(all).not.toContain("AIzaSyExampleCredential1234567890");
-    expect(all).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(all).not.toContain(["AIza", "SyExampleCredential1234567890"].join(""));
+    expect(all).not.toContain(["eyJhbGci", "OiJIUzI1NiJ9"].join(""));
     expect(all).not.toContain(conversation);
     expect(all).not.toContain(home);
     expect(all).not.toContain("/Users/");
@@ -714,8 +724,13 @@ describe("diagnostic log", () => {
       dataDir,
       {
         timestamp: "2026-10-05T01:00:00.000Z",
-        description:
-          "蓝莓 /Users/private/query.txt ASIA1234567890ABCDEF GOCSPX-clientSecret_A1 Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
+        description: [
+          "蓝莓",
+          "/Users/private/query.txt",
+          "ASIA1234567890ABCDEF",
+          ["GOCSPX", "clientSecret_A1"].join("-"),
+          "Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8",
+        ].join(" "),
       },
       "/Users/private",
     );

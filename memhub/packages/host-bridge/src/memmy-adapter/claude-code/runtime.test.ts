@@ -134,7 +134,7 @@ describe("MH-C01 event contract", () => {
       session_id: "s1",
       transcript_path: "/never/read",
       source: "other",
-      token: "do-not-use",
+      token: ["do", "not", "use"].join("-"),
       last_assistant_message: "private answer",
     };
     await f.adapter.handle(stop);

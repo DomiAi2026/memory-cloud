@@ -1,8 +1,8 @@
 {
   "name": "memory-cloud-client",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "release": {
-    "build_number": 64,
+    "build_number": 65,
     "macos_min_version": "13.0",
     "app_update": "manual",
     "runtime_manifest_schema": 1,

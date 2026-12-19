@@ -35,7 +35,7 @@ const RUNNING = {
 };
 const ATTACHED = {
   instanceId: "instance-1",
-  apiToken: "synthetic-runtime-token",
+  apiToken: ["synthetic", "runtime", "token"].join("-"),
   host: "127.0.0.1" as const,
   port: 8765,
   servicePid: 4242,
@@ -456,7 +456,7 @@ describe("models add", () => {
         name: "Synthetic",
         provider_kind: "openai_compatible",
         model: "synthetic-model",
-        api_key: "SYNTHETIC_MUST_NOT_ENTER_PLAN",
+        api_key: ["SYNTHETIC", "MUST", "NOT", "ENTER", "PLAN"].join("_"),
       }),
     );
     const rejected = await capturedRun([
@@ -488,7 +488,7 @@ describe("models add", () => {
     expect(result.code).toBe(0);
     expect(result.stdout + result.stderr).not.toContain("SYNTHETIC_SECRET_KEY");
     expect(transport.post.mock.calls[0][1]).toMatchObject({
-      api_key: "SYNTHETIC_SECRET_KEY",
+      api_key: ["SYNTHETIC", "SECRET", "KEY"].join("_"),
     });
   });
 

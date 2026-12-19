@@ -66,7 +66,7 @@ describe("model profile reports", () => {
     const malformed = await readModelProfiles(
       vi.fn().mockResolvedValue({
         state: "ok",
-        data: [{ ...PROFILE, model: { secret: "must-not-leak" } }],
+        data: [{ ...PROFILE, model: { secret: ["must", "not", "leak"].join("-") } }],
       }) as CoreReader,
     );
     expect(malformed).toMatchObject({

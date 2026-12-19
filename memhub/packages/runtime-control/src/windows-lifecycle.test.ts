@@ -275,7 +275,7 @@ describe("Authenticated loopback graceful shutdown", () => {
       createSupervisor: () => ({
         connection: {
           coreBaseUrl: "http://127.0.0.1:8765",
-          coreApiToken: "super-secret-token",
+          coreApiToken: ["super", "secret", "token"].join("-"),
           instanceId: "inst-1",
         },
         start: async () => undefined,

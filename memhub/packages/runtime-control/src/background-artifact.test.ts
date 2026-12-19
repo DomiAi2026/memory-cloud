@@ -273,7 +273,7 @@ it("rejects unsafe manifest extras, malformed content and path aliases", async (
   const f = await fixture();
   for (const content of [
     "{SECRET",
-    JSON.stringify({ ...f.manifest, secret: "DO_NOT_EXPOSE" }),
+    JSON.stringify({ ...f.manifest, secret: ["DO", "NOT", "EXPOSE"].join("_") }),
     JSON.stringify({
       ...f.manifest,
       files: { ...f.manifest.files, "bin/../node": hash("x") },

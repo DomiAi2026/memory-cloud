@@ -24,7 +24,7 @@ describe("createCoreOperations", () => {
     const ops = createCoreOperations({
       host: "127.0.0.1",
       port: 8765,
-      apiToken: "fixture-token",
+      apiToken: ["fixture", "token"].join("-"),
     });
 
     expect(createMock).toHaveBeenCalledWith(

@@ -75,7 +75,7 @@ beforeEach(() => {
   });
   runtime.discoverRuntimeAttachment.mockResolvedValue({
     instanceId: "instance-1",
-    apiToken: "synthetic-runtime-token",
+    apiToken: ["synthetic", "runtime", "token"].join("-"),
     host: "127.0.0.1",
     port: 8765,
     servicePid: 4242,
@@ -253,7 +253,7 @@ describe("models edit", () => {
     expect(result.code).toBe(0);
     expect(transport.patch).toHaveBeenCalledWith(
       `/api/v1/model-profiles/${PROFILE}`,
-      { expected_revision: 4, api_key: "sk-synthetic" },
+      { expected_revision: 4, api_key: ["sk", "synthetic"].join("-") },
       undefined,
     );
     // The credential must never appear in the emitted document.

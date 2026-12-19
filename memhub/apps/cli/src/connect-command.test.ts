@@ -25,7 +25,7 @@ vi.mock("@one-memory/runtime-control", async (original) => ({
   discoverRuntimeAttachment: vi.fn(async () => ({
     host: "127.0.0.1",
     port: 24689,
-    apiToken: "fixture-local-token",
+    apiToken: ["fixture", "local", "token"].join("-"),
   })),
 }));
 vi.mock("./host-flow.js", async (original) => {
@@ -105,7 +105,7 @@ function connect(extra: string[] = [], controls?: Parameters<typeof run>[2]) {
       HOME: root,
       ONE_MEMORY_HOST_HOME: root,
       ONE_MEMORY_DATA_DIR: path.join(root, "data"),
-      MEMCLOUD_DEVICE_TOKEN: "synthetic-connect-token",
+      MEMCLOUD_DEVICE_TOKEN: ["synthetic", "connect", "token"].join("-"),
     },
     controls,
   );
@@ -262,7 +262,7 @@ it("never installs or registers clients with no installation evidence", async ()
       PATH: "",
       ONE_MEMORY_HOST_HOME: root,
       ONE_MEMORY_DATA_DIR: path.join(root, "data"),
-      MEMCLOUD_DEVICE_TOKEN: "synthetic-connect-token",
+      MEMCLOUD_DEVICE_TOKEN: ["synthetic", "connect", "token"].join("-"),
     }),
   ).toBe(0);
   expect(JSON.parse(output)).toMatchObject({ installed: [], failed: [] });

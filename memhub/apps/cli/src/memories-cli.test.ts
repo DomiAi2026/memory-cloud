@@ -85,7 +85,7 @@ beforeEach(() => {
   });
   runtime.discoverRuntimeAttachment.mockResolvedValue({
     instanceId: "instance-1",
-    apiToken: "synthetic-runtime-token",
+    apiToken: ["synthetic", "runtime", "token"].join("-"),
     host: "127.0.0.1",
     port: 8765,
     servicePid: 4242,

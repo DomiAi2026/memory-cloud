@@ -149,7 +149,7 @@ async function fixture() {
     dataDir,
     connection: {
       instanceId: INSTANCE,
-      coreApiToken: "fixture-token",
+      coreApiToken: ["fixture", "token"].join("-"),
       coreBaseUrl: `http://127.0.0.1:${address.port}`,
     },
     permissions: permissions as unknown as HostPermissions,

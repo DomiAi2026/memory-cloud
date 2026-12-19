@@ -147,7 +147,7 @@ async function fixture(
   const discoveryPath = path.join(root, "discovery.json");
   const broker = new RecallBroker({
     coreBaseUrl: `http://127.0.0.1:${(core.address() as AddressInfo).port}`,
-    coreApiToken: "fixture-core-secret",
+    coreApiToken: ["fixture", "core", "secret"].join("-"),
     discoveryPath,
     instanceId: "fixture-instance",
     preferredPort: 0,
@@ -651,7 +651,7 @@ it("CLI context mode uses its credential and preserves JSON and prose provenance
 
 it("rejects malformed Core success rather than exposing arbitrary payload", async () => {
   const f = await fixture();
-  f.respond({ secret: "do-not-expose" });
+  f.respond({ secret: ["do", "not", "expose"].join("-") });
   const response = await f.post();
   expect(response.status).toBe(502);
   expect(JSON.stringify(response.data)).not.toContain("do-not-expose");

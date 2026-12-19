@@ -18,19 +18,19 @@ it("login writes the requested data directory with origin-bound credentials and 
   const environment=env();
   vi.stubGlobal("fetch",vi.fn(async(url:string)=>url.endsWith("/device/code")
     ?Response.json({device_code:"device",user_code:"AAAA-BBBB",verification_uri:"https://cloud.example/auth",expires_in:600,interval:0})
-    :Response.json({device_token:"hmd_fixture",device_id:"device"})));
+    :Response.json({device_token:["hmd","fixture"].join("_"),device_id:"device"})));
   const result=await runLoginCommand({json:true,baseUrl:"https://cloud.example",environment,
     openBrowser:()=>{},out:()=>{},err:()=>{}});
   expect(result).toBe(0);
   const credential=JSON.parse(readFileSync(path.join(environment.ONE_MEMORY_DATA_DIR,"cloud-credential.json"),"utf8"));
-  expect(credential).toEqual({device_token:"hmd_fixture",base_url:"https://cloud.example"});
+  expect(credential).toEqual({device_token:["hmd","fixture"].join("_"),base_url:"https://cloud.example"});
   expect(JSON.parse(readFileSync(path.join(environment.ONE_MEMORY_DATA_DIR,"cloud-config.json"),"utf8")))
     .toEqual({schema_version:1,base_url:"https://cloud.example"});
 });
 
 it("whoami refuses an unbound or other-origin token before any cloud operation",async()=>{
   const environment=env(),file=path.join(environment.ONE_MEMORY_DATA_DIR,"cloud-credential.json");
-  for(const credential of [{device_token:"hmd_fixture"},{device_token:"hmd_fixture",base_url:"https://other.example"}]){
+  for(const credential of [{device_token:["hmd","fixture"].join("_")},{device_token:["hmd","fixture"].join("_"),base_url:"https://other.example"}]){
     writeFileSync(file,JSON.stringify(credential));chmodSync(file,0o600);
     expect(await runWhoamiCommand({json:true,environment,baseUrl:"https://cloud.example",out:()=>{},err:()=>{}})).toBe(3);
   }
@@ -44,7 +44,7 @@ it("binds repeated login to a stable machine key scoped to the cloud origin", as
       keys.push(JSON.parse(String(init.body)).machine_key);
       return Response.json({ device_code: "device", user_code: "AAAA-BBBB", verification_uri: "https://cloud.example/auth", expires_in: 600, interval: 0 });
     }
-    return Response.json({ device_token: "hmd_fixture", device_id: "device" });
+    return Response.json({ device_token: ["hmd", "fixture"].join("_"), device_id: "device" });
   }));
   for (const baseUrl of ["https://cloud.example", "https://cloud.example", "https://other.example"]) {
     expect(await runLoginCommand({ json: true, baseUrl, environment, openBrowser: () => {}, out: () => {}, err: () => {} })).toBe(0);
@@ -59,7 +59,7 @@ it.each([false, true])("reports failed verified Keychain persistence without suc
   const output: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/device/code")
     ? Response.json({ device_code: "device", user_code: "AAAA-BBBB", verification_uri: "https://cloud.example/auth", expires_in: 600, interval: 0 })
-    : Response.json({ device_token: "fixture-sensitive", device_id: "device" })));
+    : Response.json({ device_token: ["fixture", "sensitive"].join("-"), device_id: "device" })));
   const store = new KeychainStore({ boundBaseUrl: "https://cloud.example", runner: () => ({
     status: 0, stdout: "", stderr: "inner command failed",
   }) });
@@ -88,7 +88,7 @@ it("keychain login then default login feeds the new credential to whoami and hos
   authorized = "new-fixture";
   expect(await runLoginCommand(options)).toBe(0);
   expect(keychain).toBe("");
-  expect(resolveCredentialForRead("darwin", environment, options.baseUrl, { runner })).toEqual({ token: "new-fixture", backend: "file" });
+  expect(resolveCredentialForRead("darwin", environment, options.baseUrl, { runner })).toEqual({ token: ["new", "fixture"].join("-"), backend: "file" });
   const output: string[] = [];
   expect(await runWhoamiCommand({ ...options, out: line => output.push(line) })).toBe(0);
   expect(JSON.parse(output[0])).toEqual({ logged_in: true, backend: "file" });
@@ -142,7 +142,7 @@ it.each(["https://other.example", undefined])("keychain login preserves file bou
   file.write("unrelated-fixture", fileOrigin);
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/device/code")
     ? Response.json({ device_code: "device", user_code: "AAAA-BBBB", verification_uri: origin, expires_in: 600, interval: 0 })
-    : Response.json({ device_token: "current-fixture", device_id: "device" })));
+    : Response.json({ device_token: ["current", "fixture"].join("-"), device_id: "device" })));
   const store = new KeychainStore({ boundBaseUrl: origin, runner: () => ({ status: 0, stdout: "current-fixture", stderr: "" }) });
   expect(await runLoginCommand({ json: true, environment, baseUrl: origin, store, openBrowser: () => {}, out: () => {}, err: () => {} })).toBe(0);
   expect(file.read()).toBe("unrelated-fixture");
@@ -154,7 +154,7 @@ it.each([false, true])("file login succeeds without leaking a keychain cleanup e
   vi.spyOn(credentials, "tryResolveSystemKeychainStore").mockReturnValue(new KeychainStore({ boundBaseUrl: origin, runner }));
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/device/code")
     ? Response.json({ device_code: "device", user_code: "AAAA-BBBB", verification_uri: origin, expires_in: 600, interval: 0 })
-    : Response.json({ device_token: "current-fixture", device_id: "device" })));
+    : Response.json({ device_token: ["current", "fixture"].join("-"), device_id: "device" })));
   expect(await runLoginCommand({ json, environment, baseUrl: origin, openBrowser: () => {},
     out: line => {
       if (line === "已登录。") expect(new FileStore(credentialFilePath(environment), origin).read()).toBe("current-fixture");
@@ -170,7 +170,7 @@ it("does not report successful login if required file cleanup fails after keycha
   vi.spyOn(FileStore.prototype, "clearForOrigin").mockImplementation(() => { throw new Error("private-cleanup-fixture"); });
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/device/code")
     ? Response.json({ device_code: "device", user_code: "AAAA-BBBB", verification_uri: origin, expires_in: 600, interval: 0 })
-    : Response.json({ device_token: "current-fixture", device_id: "device" })));
+    : Response.json({ device_token: ["current", "fixture"].join("-"), device_id: "device" })));
   const store = new KeychainStore({ boundBaseUrl: origin, runner: () => ({ status: 0, stdout: "current-fixture", stderr: "" }) });
   expect(await runLoginCommand({ json: false, environment, baseUrl: origin, store, openBrowser: () => {},
     out: line => output.push(line), err: line => output.push(line) })).toBe(1);

@@ -1,6 +1,6 @@
 {
   "name": "@one-memory/cli",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Memory Cloud bootstrap CLI for installing and managing the local-first shared memory runtime",
   "license": "Apache-2.0",
   "repository": {

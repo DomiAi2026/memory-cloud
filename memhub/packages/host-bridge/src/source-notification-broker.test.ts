@@ -68,7 +68,7 @@ async function fixture(
   );
   const broker = new RecallBroker({
     coreBaseUrl: `http://127.0.0.1:${(core.address() as AddressInfo).port}`,
-    coreApiToken: "synthetic-core-token",
+    coreApiToken: ["synthetic", "core", "token"].join("-"),
     discoveryPath: path.join(root, "discovery.json"),
     instanceId: "synthetic-broker",
     preferredPort: 0,

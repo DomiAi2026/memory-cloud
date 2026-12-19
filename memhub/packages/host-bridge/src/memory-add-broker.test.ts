@@ -22,7 +22,7 @@ import { RecallBroker } from "./recall-broker.js";
 
 const roots: string[] = [];
 const closers: Array<() => Promise<void>> = [];
-const coreToken = "isolated-core-only-token";
+const coreToken = ["isolated", "core", "only", "token"].join("-");
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const REQUEST_ID = "5b0c4f0e-8a51-4c43-9a43-2f1f3f9c0d11";

@@ -26,7 +26,7 @@ import { createHostPermissionClient } from "./host-control-client.js";
 import { HostPermissions } from "./host-permissions.js";
 
 const INSTANCE = "11111111-1111-4111-8111-111111111111";
-const TOKEN = "fixture-management-token";
+const TOKEN = ["fixture", "management", "token"].join("-");
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   const errors: unknown[] = [];

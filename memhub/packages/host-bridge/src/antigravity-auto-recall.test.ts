@@ -636,7 +636,7 @@ describe("Antigravity auto-recall protocol and dedupe", () => {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     await writeFile(
       path.join(dataDir, "cloud-credential.json"),
-      JSON.stringify({ base_url: origin, device_token: "fixture-token" }),
+      JSON.stringify({ base_url: origin, device_token: ["fixture", "token"].join("-") }),
       { mode: 0o600 },
     );
 

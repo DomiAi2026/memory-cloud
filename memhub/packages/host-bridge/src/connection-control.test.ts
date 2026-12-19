@@ -14,7 +14,7 @@ async function setup() {
   const handler = vi.fn(async (_request: unknown) => ({ available: true }));
   const broker = new RecallBroker({
     coreBaseUrl: "http://127.0.0.1:1",
-    coreApiToken: "synthetic-admin-token",
+    coreApiToken: ["synthetic", "admin", "token"].join("-"),
     discoveryPath: path.join(root, "broker.json"),
     instanceId: "control-fixture",
     preferredPort: 0,

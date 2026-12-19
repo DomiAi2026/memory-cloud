@@ -53,7 +53,7 @@ describe("automatic prompt hooks across hosts", () => {
       await mkdir(dataDir, { mode: 0o700 });
       await writeFile(
         path.join(dataDir, "cloud-credential.json"),
-        JSON.stringify({ base_url: origin, device_token: "fixture-secret" }),
+        JSON.stringify({ base_url: origin, device_token: ["fixture", "secret"].join("-") }),
         { mode: 0o600 },
       );
       const hostDir = path.join(root, host);

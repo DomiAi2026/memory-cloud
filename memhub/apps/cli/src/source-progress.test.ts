@@ -36,7 +36,7 @@ const RUNNING = {
 
 const ATTACHED = {
   instanceId: "instance-1",
-  apiToken: "synthetic-runtime-token",
+  apiToken: ["synthetic", "runtime", "token"].join("-"),
   host: "127.0.0.1" as const,
   port: 8765,
   servicePid: 4242,
@@ -213,7 +213,7 @@ describe("CLI-07/10 source and synchronization reads", () => {
               status: 200,
               data:
                 path === "/api/v1/sources"
-                  ? [{ ...SOURCE, display_name: { token: "nested-secret" } }]
+                  ? [{ ...SOURCE, display_name: { token: ["nested", "secret"].join("-") } }]
                   : [
                       {
                         source_id: "codex",

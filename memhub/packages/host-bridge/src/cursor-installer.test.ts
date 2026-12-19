@@ -11,17 +11,24 @@ import {
 } from "./cursor-installer.js";
 import { expectRestrictedFileMode } from "./expect-restricted-mode.js";
 
+const EXISTING_CURSOR_MCP = {
+  mcpServers: {
+    "fixture-existing-server": {
+      command: "/fixture/existing-mcp",
+      args: ["--fixture"],
+      env: {
+        FIXTURE_ONLY: "true",
+      },
+    },
+  },
+  fixtureSetting: "must-survive-one-memory-install",
+};
+
 describe("Cursor recall installer", () => {
   it("merges without replacing existing MCP servers, verifies, and rolls back", async () => {
     const cursorDir = await fixtureDir();
     const mcpPath = path.join(cursorDir, "mcp.json");
-    await writeFile(
-      mcpPath,
-      await readFile(
-        path.join(process.cwd(), "fixtures", "cursor", "mcp.json"),
-        "utf8",
-      ),
-    );
+    await writeFile(mcpPath, JSON.stringify(EXISTING_CURSOR_MCP, null, 2));
     const plan = await planCursorInstall(options(cursorDir));
     await applyCursorInstall(plan);
     await verifyCursorInstall(cursorDir);

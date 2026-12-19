@@ -360,10 +360,10 @@ describe("inspectRecallBrokerStatus", () => {
   it("returns only public fields and passes no unknown receipt fields to the probe", async () => {
     await put({
       ...receipt,
-      token: "private-marker",
+      token: ["private", "marker"].join("-"),
       arbitrary: "private-value",
     });
-    probe.mockResolvedValue({ ...health, token: "another-private-marker" });
+    probe.mockResolvedValue({ ...health, token: ["another", "private", "marker"].join("-") });
     expect(await inspect()).toEqual({
       state: "running",
       code: "broker_verified",

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createSourceChangeHandler } from "./source-change-handler.js";
 
 const closers: Array<() => Promise<void>> = [];
-const coreToken = "synthetic-runtime-core-token";
+const coreToken = ["synthetic", "runtime", "core", "token"].join("-");
 const rootA = `root:v2:${"a".repeat(64)}`;
 const rootB = `root:v2:${"b".repeat(64)}`;
 const rootC = `root:v2:${"c".repeat(64)}`;

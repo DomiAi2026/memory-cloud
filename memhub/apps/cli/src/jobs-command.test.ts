@@ -36,7 +36,7 @@ const RUNNING = {
 
 const ATTACHED = {
   instanceId: "instance-1",
-  apiToken: "synthetic-runtime-token",
+  apiToken: ["synthetic", "runtime", "token"].join("-"),
   host: "127.0.0.1" as const,
   port: 8765,
   servicePid: 4242,

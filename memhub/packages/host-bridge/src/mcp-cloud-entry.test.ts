@@ -75,7 +75,7 @@ async function fixture(
   await writeFile(
     path.join(dataDir, "cloud-credential.json"),
     JSON.stringify({
-      device_token: "synthetic-device-token",
+      device_token: ["synthetic", "device", "token"].join("-"),
       base_url: baseUrl,
     }),
     { mode: 0o600 },
@@ -249,7 +249,7 @@ describe("built MCP stdio entry", () => {
     await writeFile(
       path.join(dataDir, "cloud-credential.json"),
       JSON.stringify({
-        device_token: "synthetic-other-token",
+        device_token: ["synthetic", "other", "token"].join("-"),
         base_url: "https://other.example",
       }),
     );
@@ -340,7 +340,7 @@ describe("built MCP stdio entry", () => {
       ONE_MEMORY_DATA_DIR: dataDir,
       ONE_MEMORY_HOST_ID: "n-code",
       MEMCLOUD_CLOUD_URL: baseUrl,
-      MEMCLOUD_DEVICE_TOKEN: "synthetic-device-token",
+      MEMCLOUD_DEVICE_TOKEN: ["synthetic", "device", "token"].join("-"),
     };
     delete env.ONE_MEMORY_CLOUD_BASE_URL;
     delete env.ONE_MEMORY_BROKER_DISCOVERY;

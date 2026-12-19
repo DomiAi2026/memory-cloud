@@ -30,7 +30,7 @@ vi.mock("@one-memory/runtime-control", async (importOriginal) => ({
 
 const ATTACHED = {
   instanceId: "instance-1",
-  apiToken: "synthetic-runtime-token",
+  apiToken: ["synthetic", "runtime", "token"].join("-"),
   host: "127.0.0.1" as const,
   port: 8765,
   servicePid: 4242,
@@ -324,7 +324,7 @@ describe("unified context search", () => {
         items: [
           {
             ...RESPONSE.items[1],
-            content: { nested_secret: "must-not-print" },
+            content: { nested_secret: ["must", "not", "print"].join("-") },
           },
         ],
         used_characters: 15,

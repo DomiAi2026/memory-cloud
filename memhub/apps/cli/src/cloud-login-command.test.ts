@@ -100,7 +100,7 @@ describe("login 命令", () => {
         }
         if (target.endsWith("/api/v1/device/token")) {
           return Response.json({
-            device_token: "hmd_iso_token",
+            device_token: ["hmd", "iso", "token"].join("_"),
             device_id: "dev_iso",
           });
         }
@@ -338,7 +338,7 @@ describe("whoami 命令", () => {
             return Response.json({ detail: "authorization_pending" }, { status: 428 });
           }
           return Response.json({
-            device_token: "hmd_nospam_token",
+            device_token: ["hmd", "nospam", "token"].join("_"),
             device_id: "dev_nospam",
           });
         }

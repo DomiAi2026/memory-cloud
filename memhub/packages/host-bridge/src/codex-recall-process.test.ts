@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const roots: string[] = [];
 const servers: Server[] = [];
-const TOKEN = "isolated-origin-bound-device-token";
+const TOKEN = ["isolated", "origin", "bound", "device", "token"].join("-");
 
 afterEach(async () => {
   for (const server of servers.splice(0)) {

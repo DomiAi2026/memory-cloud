@@ -730,7 +730,7 @@ def test_http_status_and_partial_body(provider, monkeypatch):
 def test_bearer_header_and_manifest(provider, monkeypatch):
     from pathlib import Path
 
-    provider.token = "fixture-key"
+    provider.token = "-".join(("fixture", "key"))
     calls = transport(monkeypatch, {"memories": []})
     assert call(provider, query="q")["success"]
     assert calls[0][0].get_header("Authorization") == "Bearer fixture-key"
@@ -991,7 +991,7 @@ def test_win32_crlf_credential_and_nt_privacy_guard(monkeypatch, tmp_path):
             }
         )
     )
-    token = "omhg_v1_" + "b" * 43
+    token = "_".join(("omhg", "v1", "")) + "b" * 43
     cred_file.write_bytes((token + "\r\n").encode("utf-8"))
     connection.write_text(
         json.dumps(

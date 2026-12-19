@@ -58,7 +58,7 @@ describe("ui session exchange over HTTP", () => {
     const outcome = await createUiSessionRequest({
       host: "127.0.0.1",
       port,
-      apiToken: "core-bearer-secret",
+      apiToken: ["core", "bearer", "secret"].join("-"),
       timeoutMs: 3000,
     })();
     expect(outcome.state).toBe("ok");

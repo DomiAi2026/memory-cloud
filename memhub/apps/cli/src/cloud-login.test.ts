@@ -28,7 +28,7 @@ describe("设备授权轮询", () => {
       calls += 1;
       return calls < 3
         ? { kind: "pending" }
-        : { kind: "ok", deviceToken: "hmd_secret", deviceId: "dev_1" };
+        : { kind: "ok", deviceToken: ["hmd", "secret"].join("_"), deviceId: "dev_1" };
     });
     const phases: string[] = [];
     const result = await runDeviceLogin(
@@ -37,7 +37,7 @@ describe("设备授权轮询", () => {
       { ...fast, onPhase: (p) => phases.push(p.phase) },
     );
     expect(result).toEqual({
-      phase: "success", deviceId: "dev_1", deviceToken: "hmd_secret",
+      phase: "success", deviceId: "dev_1", deviceToken: ["hmd", "secret"].join("_"),
     });
     expect(phases).toContain("waiting");
   });

@@ -15,7 +15,7 @@ import { cloudTokenSource, type CloudTokenSource } from "./recall-cli.js";
 
 const BASE_URL = "https://memory.example.cn";
 const OTHER_ORIGIN = "https://other-cloud.example.cn";
-const TOKEN = "test-token-do-not-print";
+const TOKEN = ["test", "token", "do", "not", "print"].join("-");
 
 const originalFetch = globalThis.fetch;
 

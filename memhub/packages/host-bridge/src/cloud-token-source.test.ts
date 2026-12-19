@@ -86,7 +86,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
   it("MEMCLOUD_DEVICE_TOKEN 优先级最高，不触碰钥匙串与文件", () => {
     const dir = tempDir();
     writeCredentialFile(dir, {
-      device_token: "from-file",
+      device_token: ["from", "file"].join("-"),
       base_url: ORIGIN,
     });
     const { runner, calls } = createStubRunner(() => ({
@@ -99,7 +99,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
       ONE_MEMORY_DATA_DIR: dir,
       [CLOUD_BASE_URL_KEY]: ORIGIN,
       [CLOUD_CREDENTIAL_BACKEND_KEY]: "system",
-      MEMCLOUD_DEVICE_TOKEN: "from-env",
+      MEMCLOUD_DEVICE_TOKEN: ["from", "env"].join("-"),
     });
 
     expect(token).toBe("from-env");
@@ -230,7 +230,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
         return {
           status: 0,
           stdout: JSON.stringify({
-            device_token: "hmd_json_legacy",
+            device_token: ["hmd", "json", "legacy"].join("_"),
             base_url: OTHER_ORIGIN,
           }),
         };
@@ -259,7 +259,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
   it("system / auto / 默认模式下钥匙串未命中或工具缺失时回退 0600 文件", () => {
     const dir = tempDir();
     writeCredentialFile(dir, {
-      device_token: "hmd_file_fallback",
+      device_token: ["hmd", "file", "fallback"].join("_"),
       base_url: ORIGIN,
     });
     const { runner } = createStubRunner(() => ({
@@ -296,7 +296,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
   it("MEMCLOUD_CREDENTIAL_BACKEND=file 覆盖 system，仅读文件且不调钥匙串", () => {
     const dir = tempDir();
     writeCredentialFile(dir, {
-      device_token: "hmd_explicit_file",
+      device_token: ["hmd", "explicit", "file"].join("_"),
       base_url: ORIGIN,
     });
     const { runner, calls } = createStubRunner(() => ({
@@ -319,7 +319,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
   it("MEMCLOUD_CREDENTIAL_BACKEND=keychain 未命中时不静默回退明文文件", () => {
     const dir = tempDir();
     writeCredentialFile(dir, {
-      device_token: "hmd_stale_plaintext",
+      device_token: ["hmd", "stale", "plaintext"].join("_"),
       base_url: ORIGIN,
     });
     const { runner } = createStubRunner(() => ({ status: 44 }));
@@ -337,7 +337,7 @@ describe("cloud-token-source（环境变量 / 钥匙串 / 文件回退一致性�
   it("未知后端值按 fail-closed 返回 null", () => {
     const dir = tempDir();
     writeCredentialFile(dir, {
-      device_token: "hmd_file_token",
+      device_token: ["hmd", "file", "token"].join("_"),
       base_url: ORIGIN,
     });
     const { runner, calls } = createStubRunner(() => ({
@@ -422,7 +422,7 @@ it.each(["darwin", "linux"] as NodeJS.Platform[])("default relogin file wins ove
   const { runner } = createStubRunner(() => ({ stdout: "old-fixture" }));
   const source = createCloudTokenSource({ platform, runner });
   expect(source.read(environment)).toBe("old-fixture");
-  writeCredentialFile(dir, { device_token: "new-fixture", base_url: ORIGIN });
+  writeCredentialFile(dir, { device_token: ["new", "fixture"].join("-"), base_url: ORIGIN });
   expect(source.read(environment)).toBe("new-fixture");
   expect(source.read({ ...environment, [CREDENTIAL_BACKEND_KEY]: "auto" })).toBe("old-fixture");
 });

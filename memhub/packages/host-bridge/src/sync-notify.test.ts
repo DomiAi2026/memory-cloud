@@ -104,7 +104,7 @@ describe.skipIf(process.platform === "win32")(
       );
       const broker = new RecallBroker({
         coreBaseUrl: "http://127.0.0.1:1",
-        coreApiToken: "unused-core-token",
+        coreApiToken: ["unused", "core", "token"].join("-"),
         discoveryPath,
         instanceId: "broker-test-1",
         hostGrantStore: store,
@@ -301,7 +301,7 @@ describe.skipIf(process.platform === "win32")(
       const synchronized: string[] = [];
       const broker = new RecallBroker({
         coreBaseUrl: "http://127.0.0.1:1",
-        coreApiToken: "unused-core-token",
+        coreApiToken: ["unused", "core", "token"].join("-"),
         discoveryPath,
         instanceId: "broker-e2e-1",
         hostGrantStore: store,

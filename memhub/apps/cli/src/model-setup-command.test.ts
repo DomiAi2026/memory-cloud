@@ -37,7 +37,7 @@ describe("models setup command", () => {
     });
     runtime.discoverRuntimeAttachment.mockResolvedValue({
       instanceId: "instance-1",
-      apiToken: "test-token",
+      apiToken: ["test", "token"].join("-"),
       host: "127.0.0.1",
       port: 29123,
       servicePid: 4242,

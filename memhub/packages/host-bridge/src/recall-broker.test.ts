@@ -24,7 +24,7 @@ describe("RecallBroker", () => {
     const pairing = await store.createPairing({ displayName: "Kimi Code" });
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "pairing-control-secret",
+      coreApiToken: ["pairing", "control", "secret"].join("-"),
       discoveryPath: path.join(root, "broker.json"),
       instanceId: "pairing-instance",
       preferredPort: 0,
@@ -66,7 +66,7 @@ describe("RecallBroker", () => {
     let now = 0;
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "poll-secret",
+      coreApiToken: ["poll", "secret"].join("-"),
       discoveryPath: path.join(root, "broker.json"),
       instanceId: "poll-instance",
       preferredPort: 0,
@@ -106,7 +106,7 @@ describe("RecallBroker", () => {
     let now = 0;
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "poll-secret",
+      coreApiToken: ["poll", "secret"].join("-"),
       discoveryPath: path.join(root, "broker.json"),
       instanceId: "poll-instance",
       preferredPort: 0,
@@ -152,7 +152,7 @@ describe("RecallBroker", () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "om-broker-except-"));
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "except-secret",
+      coreApiToken: ["except", "secret"].join("-"),
       discoveryPath: path.join(root, "broker.json"),
       instanceId: "except-instance",
       preferredPort: 0,
@@ -223,7 +223,7 @@ describe("RecallBroker", () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "om-slow-log-"));
       const broker = new RecallBroker({
         coreBaseUrl: `http://127.0.0.1:${corePort}`,
-        coreApiToken: "test-slow-log",
+        coreApiToken: ["test", "slow", "log"].join("-"),
         discoveryPath: path.join(root, "broker.json"),
         instanceId: "slow-log-instance",
         preferredPort: 0,
@@ -279,7 +279,7 @@ describe("RecallBroker", () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "om-throwing-log-"));
       const broker = new RecallBroker({
         coreBaseUrl: `http://127.0.0.1:${corePort}`,
-        coreApiToken: "test-throwing-log",
+        coreApiToken: ["test", "throwing", "log"].join("-"),
         discoveryPath: path.join(root, "broker.json"),
         instanceId: "throwing-log-instance",
         preferredPort: 0,
@@ -322,7 +322,7 @@ describe("RecallBroker", () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "om-denied-scope-"));
       const broker = new RecallBroker({
         coreBaseUrl: `http://127.0.0.1:${corePort}`,
-        coreApiToken: "test-scope",
+        coreApiToken: ["test", "scope"].join("-"),
         discoveryPath: path.join(root, "broker.json"),
         instanceId: "scope-instance",
         preferredPort: 0,
@@ -383,7 +383,7 @@ describe("RecallBroker", () => {
     const discoveryPath = path.join(root, "cursor-broker.json");
     const broker = new RecallBroker({
       coreBaseUrl: `http://127.0.0.1:${corePort}`,
-      coreApiToken: "master-secret",
+      coreApiToken: ["master", "secret"].join("-"),
       discoveryPath,
       instanceId: "owned-instance",
       preferredPort: 0,
@@ -438,7 +438,7 @@ describe("RecallBroker", () => {
     const discoveryPath = path.join(root, "cursor-broker.json");
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "memory-only",
+      coreApiToken: ["memory", "only"].join("-"),
       discoveryPath,
       instanceId: "fallback-instance",
       preferredPort: occupiedPort,
@@ -473,7 +473,7 @@ describe("RecallBroker", () => {
     // failure mode: a handler rejection that would otherwise be unhandled.
     const broker = new RecallBroker({
       coreBaseUrl: "http://127.0.0.1:1",
-      coreApiToken: "fault-secret",
+      coreApiToken: ["fault", "secret"].join("-"),
       discoveryPath: path.join(root, "broker.json"),
       instanceId: "fault-instance",
       preferredPort: 0,

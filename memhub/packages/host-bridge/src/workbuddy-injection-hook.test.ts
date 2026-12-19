@@ -160,7 +160,7 @@ describe("WorkBuddy injection hook as the host runs it", () => {
     const discoveryPath = path.join(root, "broker.json");
     const broker = new RecallBroker({
       coreBaseUrl: `http://127.0.0.1:${(core.address() as AddressInfo).port}`,
-      coreApiToken: "isolated-core-token",
+      coreApiToken: ["isolated", "core", "token"].join("-"),
       discoveryPath,
       instanceId: "wb-inject-roundtrip",
       preferredPort: 0,

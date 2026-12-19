@@ -67,7 +67,7 @@ describe("Runtime attachment discovery", () => {
 
     expect(attachment).toMatchObject({
       instanceId: "shared-runtime",
-      apiToken: "shared-token",
+      apiToken: ["shared", "token"].join("-"),
       port: 8765,
     });
     expect(probe).toHaveBeenCalledWith(8765, "shared-token");

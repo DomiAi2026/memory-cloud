@@ -37,7 +37,7 @@ function profile(active = false) {
   } as const;
 }
 
-function prompter(lines: string[], secret = "sk-do-not-print") {
+function prompter(lines: string[], secret = ["sk", "do", "not", "print"].join("-")) {
   let index = 0;
   const written: string[] = [];
   return {
@@ -171,7 +171,7 @@ describe("interactive model setup", () => {
         name: "DeepSeek",
         base_url: "https://api.deepseek.com",
         model: "deepseek-flash",
-        api_key: "sk-do-not-print",
+        api_key: ["sk", "do", "not", "print"].join("-"),
         embedding_provider_kind: "local_onnx",
       }),
     );

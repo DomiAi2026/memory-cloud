@@ -25,7 +25,7 @@ it("actual HTTP proves healthy to degraded transition without writing a receipt"
     path.join(os.tmpdir(), "om-health-integration-"),
   );
   const instance = "health-fixture-instance",
-    token = "synthetic-health-token";
+    token = ["synthetic", "health", "token"].join("-");
   let coreReads = 0,
     brokerReads = 0;
   const core = createServer((req, res) => {

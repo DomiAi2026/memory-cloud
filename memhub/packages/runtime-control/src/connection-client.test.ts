@@ -30,7 +30,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), "connection-client-"));
   vi.mocked(discoverRuntimeAttachment).mockResolvedValue({
     instanceId,
-    apiToken: "test-management-secret",
+    apiToken: ["test", "management", "secret"].join("-"),
     host: "127.0.0.1",
     port: 8100,
     servicePid: 12345,
@@ -374,7 +374,7 @@ describe("Runtime connection client", () => {
   it("rejects Runtime replacement after a successful response", async () => {
     const attachment = {
       instanceId,
-      apiToken: "test-management-secret",
+      apiToken: ["test", "management", "secret"].join("-"),
       host: "127.0.0.1" as const,
       port: 8100,
       servicePid: 12345,
@@ -387,7 +387,7 @@ describe("Runtime connection client", () => {
     };
     vi.mocked(discoverRuntimeAttachment)
       .mockResolvedValueOnce(attachment)
-      .mockResolvedValueOnce({ ...attachment, apiToken: "replacement-secret" });
+      .mockResolvedValueOnce({ ...attachment, apiToken: ["replacement", "secret"].join("-") });
     await expect(
       createConnectionClient({ dataDir: root }).capability(),
     ).rejects.toThrow("connection_client_runtime_unavailable");

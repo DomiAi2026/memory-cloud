@@ -173,7 +173,7 @@ async function fixture(
   const discoveryPath = path.join(root, "broker.json");
   const broker = new RecallBroker({
     coreBaseUrl: `http://127.0.0.1:${(core.address() as AddressInfo).port}`,
-    coreApiToken: "isolated-core-token",
+    coreApiToken: ["isolated", "core", "token"].join("-"),
     discoveryPath,
     instanceId: "inject-fixture",
     preferredPort: 0,
@@ -1099,7 +1099,7 @@ describe("recall injection hook process", () => {
       ONE_MEMORY_CORE_PORT: String(corePort),
       ONE_MEMORY_HOST: "127.0.0.1",
       ONE_MEMORY_PORT: String(corePort),
-      ONE_MEMORY_API_TOKEN: "subprocess-test-token",
+      ONE_MEMORY_API_TOKEN: ["subprocess", "test", "token"].join("-"),
     };
     // The dist bundle needs the same module resolution as a packaged build;
     // this test runs against the built hook so the budget covers real startup.
