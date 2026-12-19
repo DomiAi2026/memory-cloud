@@ -1,6 +1,8 @@
 <div align="center">
 
 # Memory Cloud — Client, CLI & Pure-Cloud MCP Server
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-domiai2026-memory-cloud-661ba129/badge.svg)](https://www.tensorblock.co/mcp/servers/github-domiai2026-memory-cloud-661ba129)
+
 
 **Shared cloud memory across every AI.**
 

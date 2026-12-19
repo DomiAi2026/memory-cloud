@@ -1,6 +1,8 @@
 <div align="center">
 
 # Memory Cloud — 客户端连接器、CLI 与纯云端 MCP 服务
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-domiai2026-memory-cloud-661ba129/badge.svg)](https://www.tensorblock.co/mcp/servers/github-domiai2026-memory-cloud-661ba129)
+
 
 **所有 AI，共享你的云端记忆。**
 
