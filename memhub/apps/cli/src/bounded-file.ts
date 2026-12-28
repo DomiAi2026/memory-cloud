@@ -18,10 +18,37 @@ const SDDL_SID_ALIASES: Readonly<Record<string, string>> = {
   AU: "S-1-5-11",
   BU: "S-1-5-32-545",
   BG: "S-1-5-32-546",
-  LG: "S-1-5-32-547",
+  PU: "S-1-5-32-547",
+  AO: "S-1-5-32-548",
+  SO: "S-1-5-32-549",
+  PO: "S-1-5-32-550",
+  BO: "S-1-5-32-551",
+  RE: "S-1-5-32-552",
+  RU: "S-1-5-32-554",
+  RD: "S-1-5-32-555",
+  NO: "S-1-5-32-556",
+  MU: "S-1-5-32-558",
+  LU: "S-1-5-32-559",
+  IS: "S-1-5-32-568",
+  CY: "S-1-5-32-569",
+  ER: "S-1-5-32-573",
+  CD: "S-1-5-32-574",
+  RA: "S-1-5-32-575",
+  ES: "S-1-5-32-576",
+  MS: "S-1-5-32-577",
+  HA: "S-1-5-32-578",
+  AA: "S-1-5-32-579",
+  RM: "S-1-5-32-580",
+  ED: "S-1-5-9",
   IU: "S-1-5-4",
+  NU: "S-1-5-2",
+  SU: "S-1-5-6",
+  AN: "S-1-5-7",
+  PS: "S-1-5-10",
+  RC: "S-1-5-12",
   LS: "S-1-5-19",
   NS: "S-1-5-20",
+  WR: "S-1-5-33",
   CO: "S-1-3-0",
   CG: "S-1-3-1",
   OW: "S-1-3-4",
@@ -85,6 +112,8 @@ function extractSddlDaclSection(sddlText: string): string | null {
   for (const rawLine of sddlText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+    // Skip Windows drive-letter path headers (e.g. `D:\a\_temp\...` from `icacls /save`).
+    if (/^[A-Za-z]:[\\/]/.test(line)) continue;
     let cursor = 0;
     while (cursor + 1 < line.length) {
       if (line[cursor + 1] !== ":" || !/[OGDS]/i.test(line[cursor] ?? "")) {
@@ -122,7 +151,12 @@ function extractSddlDaclSection(sddlText: string): string | null {
         }
         cursor += 1;
       }
-      if (key === "D") return line.slice(start, cursor).trim();
+      if (key === "D") {
+        const candidate = line.slice(start, cursor).trim();
+        if (/^(?:NO_ACCESS_CONTROL|[PAIAR]*(?:\(|$))/i.test(candidate)) {
+          return candidate;
+        }
+      }
     }
   }
   return null;
@@ -262,6 +296,7 @@ async function verifyWindowsOwnerOnlyFile(
       path.win32.resolve(filePath),
       "/save",
       tmpSddlFile,
+      "/L",
     ]);
     if (result.code !== 0) {
       throw new Error("fs_security_windows_acl_inspect_failed");

@@ -25,6 +25,7 @@ export interface EnsureRuntimeOptions {
   launch: RuntimeLaunch;
   attempts?: number;
   delayMs?: number;
+  platform?: NodeJS.Platform;
   spawnProcess?: (
     command: string,
     args: readonly string[],
@@ -49,8 +50,20 @@ export interface WaitForRuntimeOptions {
   dataDir: string;
   attempts?: number;
   delayMs?: number;
+  platform?: NodeJS.Platform;
   processIsAlive?: (pid: number) => boolean;
   probeIdentity?: (port: number, apiToken: string) => Promise<HealthResponse>;
+}
+
+/**
+ * Windows cold starts run `sdk-migration-status` (10-25s under Defender)
+ * sequentially before CoreSupervisor's own 60s readiness budget and Broker
+ * startup, so keep the outer ceiling at 90s (`360 * 250ms`).
+ */
+export function defaultRuntimeReadyAttempts(
+  platform: NodeJS.Platform = process.platform,
+): number {
+  return platform === "win32" ? 360 : 120;
 }
 
 export async function ensureRuntimeProcess(
@@ -79,7 +92,8 @@ export async function ensureRuntimeProcess(
   });
   child.unref();
 
-  const attempts = options.attempts ?? 120;
+  const attempts =
+    options.attempts ?? defaultRuntimeReadyAttempts(options.platform);
   const delayMs = options.delayMs ?? 250;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
@@ -90,7 +104,8 @@ export async function ensureRuntimeProcess(
       if (
         !(error instanceof RuntimeDiscoveryError) ||
         (error.code !== "runtime_service_not_ready" &&
-          error.code !== "runtime_service_receipt_invalid")
+          error.code !== "runtime_service_receipt_invalid" &&
+          error.code !== "runtime_identity_unavailable")
       ) {
         throw error;
       }
@@ -115,7 +130,8 @@ export async function ensureRuntimeProcess(
 export async function waitForRuntimeProcess(
   options: WaitForRuntimeOptions,
 ): Promise<void> {
-  const attempts = options.attempts ?? 120;
+  const attempts =
+    options.attempts ?? defaultRuntimeReadyAttempts(options.platform);
   const delayMs = options.delayMs ?? 250;
   const waitStarted = Date.now();
   for (let attempt = 0; attempt < attempts; attempt += 1) {

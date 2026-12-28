@@ -35,7 +35,10 @@ import {
   readSdkMigrationBlock,
   writeSdkMigrationLog,
 } from "./sdk-migration-log.js";
-import { createServiceLogCapture } from "./service-log.js";
+import {
+  createServiceLogCapture,
+  type ServiceLogCapture,
+} from "./service-log.js";
 import {
   appOwnedRuntimeShouldStop,
   disableRuntimeService,
@@ -1049,6 +1052,111 @@ export async function holdUntilSdkMigrated(
   }
 }
 
+const DETACHED_STDIO_ERROR_CODES = new Set(["EPIPE", "ENOTCONN", "EBADF"]);
+
+interface MirrorableStream {
+  write: typeof process.stdout.write;
+  on?: (event: string, listener: (error: NodeJS.ErrnoException) => void) => unknown;
+  off?: (event: string, listener: (error: NodeJS.ErrnoException) => void) => unknown;
+}
+
+function decodeStreamChunk(chunk: string | Uint8Array): string | null {
+  if (typeof chunk === "string") return chunk;
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(
+      chunk.buffer,
+      chunk.byteOffset,
+      chunk.byteLength,
+    ).toString("utf8");
+  }
+  return null;
+}
+
+function isDetachedStdioError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === "string" && DETACHED_STDIO_ERROR_CODES.has(code);
+}
+
+/**
+ * Mirror writes sent through stdout/stderr without switching them into flowing
+ * readable mode: calling `.on("data")` on detached Windows Task Scheduler
+ * stdio sockets triggers `Error: read ENOTCONN` and kills the Runtime.
+ */
+export function attachProcessStreamLogMirror(
+  ownLogs: ServiceLogCapture,
+  streams: { stdout: MirrorableStream; stderr: MirrorableStream } = {
+    stdout: process.stdout,
+    stderr: process.stderr,
+  },
+): () => void {
+  const cleanups: Array<() => void> = [];
+  const entries: Array<
+    [MirrorableStream, (chunk: string) => Promise<void>]
+  > = [
+    [streams.stdout, (chunk) => ownLogs.writeStdout(chunk)],
+    [streams.stderr, (chunk) => ownLogs.writeStderr(chunk)],
+  ];
+  for (const [target, sink] of entries) {
+    const hadOwnWrite = Object.prototype.hasOwnProperty.call(target, "write");
+    const ownWriteDescriptor = hadOwnWrite
+      ? Object.getOwnPropertyDescriptor(target, "write")
+      : undefined;
+    const originalWrite = target.write;
+    const wrappedWrite = function (
+      chunk: string | Uint8Array,
+      encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+      callback?: (error?: Error | null) => void,
+    ): boolean {
+      try {
+        const text = decodeStreamChunk(chunk);
+        if (text !== null && text.length > 0) {
+          void Promise.resolve(sink(text)).catch(() => undefined);
+        }
+      } catch {
+        // Best-effort log mirroring must never break runtime writes.
+      }
+      try {
+        const callArgs =
+          encodingOrCallback === undefined
+            ? [chunk]
+            : callback === undefined
+              ? [chunk, encodingOrCallback]
+              : [chunk, encodingOrCallback, callback];
+        return Reflect.apply(originalWrite, target, callArgs) as boolean;
+      } catch (error) {
+        if (isDetachedStdioError(error)) {
+          const cb =
+            typeof encodingOrCallback === "function"
+              ? encodingOrCallback
+              : callback;
+          cb?.();
+          return true;
+        }
+        throw error;
+      }
+    } as typeof process.stdout.write;
+    target.write = wrappedWrite;
+    const onError = (error: NodeJS.ErrnoException) => {
+      if (isDetachedStdioError(error)) return;
+      throw error;
+    };
+    target.on?.("error", onError);
+    cleanups.push(() => {
+      target.off?.("error", onError);
+      if (target.write === wrappedWrite) {
+        if (hadOwnWrite && ownWriteDescriptor) {
+          Object.defineProperty(target, "write", ownWriteDescriptor);
+        } else {
+          delete (target as { write?: typeof process.stdout.write }).write;
+        }
+      }
+    });
+  }
+  return () => {
+    for (const cleanup of cleanups) cleanup();
+  };
+}
+
 export async function runRuntimeCli(
   arguments_: readonly string[],
   environment: NodeJS.ProcessEnv = process.env,
@@ -1081,60 +1189,56 @@ export async function runRuntimeCli(
   // Runtime itself prints would otherwise be lost. Best effort -- a logging
   // problem must never stop the Runtime.
   const ownLogs = await createServiceLogCapture(config.dataDir);
-  if (ownLogs !== null) {
-    const mirror = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
-      void (stream === "stdout"
-        ? ownLogs.writeStdout(chunk.toString())
-        : ownLogs.writeStderr(chunk.toString()));
-    };
-    process.stdout.on("data", mirror("stdout"));
-    process.stderr.on("data", mirror("stderr"));
-  }
-  // One listener for the whole life of the process: a stop while waiting on
-  // an unfinished migration and a stop while serving are the same request.
-  const stopRequested = waitForStopSignal();
-  let resolveShutdown!: () => void;
-  const shutdownRequested = new Promise<void>((resolve) => {
-    resolveShutdown = resolve;
-  });
-  const combinedStop = Promise.race([stopRequested, shutdownRequested]);
-  const idleRemoval = new AbortController();
-  const held = await holdUntilSdkMigrated(config, {
-    stopped: Promise.race([
-      combinedStop,
-      waitForAppRemoval(
-        {
-          dataDir: config.dataDir,
-          markerPath: environment.ONE_MEMORY_SERVICE_ENABLE_MARKER,
-        },
-        idleRemoval.signal,
-      ),
-    ]),
-  }).finally(() => idleRemoval.abort());
-  if (held === "stop") {
-    await ownLogs?.flush();
-    return 0;
-  }
-  const service = await createRuntimeService(config, resolveShutdown);
-  await service.start();
-  const appRemoval = new AbortController();
+  const detachLogMirror =
+    ownLogs !== null ? attachProcessStreamLogMirror(ownLogs) : null;
   try {
-    await Promise.race([
-      combinedStop,
-      waitForAppRemoval(
-        {
-          dataDir: config.dataDir,
-          markerPath: environment.ONE_MEMORY_SERVICE_ENABLE_MARKER,
-        },
-        appRemoval.signal,
-      ),
-    ]);
+    // One listener for the whole life of the process: a stop while waiting on
+    // an unfinished migration and a stop while serving are the same request.
+    const stopRequested = waitForStopSignal();
+    let resolveShutdown!: () => void;
+    const shutdownRequested = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+    const combinedStop = Promise.race([stopRequested, shutdownRequested]);
+    const idleRemoval = new AbortController();
+    const held = await holdUntilSdkMigrated(config, {
+      stopped: Promise.race([
+        combinedStop,
+        waitForAppRemoval(
+          {
+            dataDir: config.dataDir,
+            markerPath: environment.ONE_MEMORY_SERVICE_ENABLE_MARKER,
+          },
+          idleRemoval.signal,
+        ),
+      ]),
+    }).finally(() => idleRemoval.abort());
+    if (held === "stop") {
+      return 0;
+    }
+    const service = await createRuntimeService(config, resolveShutdown);
+    await service.start();
+    const appRemoval = new AbortController();
+    try {
+      await Promise.race([
+        combinedStop,
+        waitForAppRemoval(
+          {
+            dataDir: config.dataDir,
+            markerPath: environment.ONE_MEMORY_SERVICE_ENABLE_MARKER,
+          },
+          appRemoval.signal,
+        ),
+      ]);
+    } finally {
+      appRemoval.abort();
+      await service.stop();
+    }
+    return 0;
   } finally {
-    appRemoval.abort();
-    await service.stop();
+    detachLogMirror?.();
     await ownLogs?.flush();
   }
-  return 0;
 }
 
 export async function waitForAppRemoval(

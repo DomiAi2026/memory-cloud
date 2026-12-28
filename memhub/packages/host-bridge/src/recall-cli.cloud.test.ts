@@ -426,6 +426,21 @@ describe("recall cli in cloud mode", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("refuses plaintext http for non-loopback cloud origins", async () => {
+    const fetchMock = stubFetch(() => jsonResponse({ results: RESULTS }));
+
+    const result = await runRecallCli(
+      ["发布日"],
+      { [BASE_URL_KEY]: "http://evil.example.com" },
+      "/Users/someone",
+      "/Users/someone",
+    );
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toContain("must use https for non-loopback hosts");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("still uses the local broker when no cloud base URL is named", async () => {
     const fetchMock = stubFetch(() => jsonResponse({ results: RESULTS }));
 

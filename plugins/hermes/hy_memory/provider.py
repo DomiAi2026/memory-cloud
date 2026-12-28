@@ -492,7 +492,7 @@ def _win32_token_sids(
     kernel32: Any,
     token_user_cls: Any,
     token_owner_cls: Any,
-) -> tuple[Any, Any | None, Any, Any] | None:
+) -> tuple[Any, Any | None, Any, Any, Any] | None:
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
         kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
@@ -530,11 +530,18 @@ def _win32_token_sids(
             22, None, sys_buf, ctypes.byref(sys_len)
         ):
             return None
+        admins_len = wintypes.DWORD(68)
+        admins_buf = ctypes.create_string_buffer(admins_len.value)
+        if not advapi32.CreateWellKnownSid(
+            26, None, admins_buf, ctypes.byref(admins_len)
+        ):
+            return None
         return (
             ctypes.c_void_p(user_info.User.Sid),
             ctypes.c_void_p(token_owner_sid) if token_owner_sid else None,
             ctypes.c_void_p(ctypes.cast(sys_buf, ctypes.c_void_p).value),
-            (user_buf, owner_buf, sys_buf),
+            ctypes.c_void_p(ctypes.cast(admins_buf, ctypes.c_void_p).value),
+            (user_buf, owner_buf, sys_buf, admins_buf),
         )
     finally:
         kernel32.CloseHandle(token)
@@ -559,7 +566,7 @@ def _win32_protect_private_path(target: str, *, is_dir: bool = False) -> None:
     )
     if sids is None:
         raise OSError("win32_token_sids_unavailable")
-    user_sid, _token_owner_sid, system_sid, _keepalive = sids
+    user_sid, _token_owner_sid, system_sid, _admins_sid, _keepalive = sids
     inherit = (0x2 | 0x1) if is_dir else 0
     entries = (explicit_access_cls * 2)()
     for index, sid in enumerate((user_sid.value, system_sid.value)):
@@ -580,8 +587,11 @@ def _win32_protect_private_path(target: str, *, is_dir: bool = False) -> None:
     invalid_handle = ctypes.c_void_p(-1).value
     flags = 0x00000080 | 0x00200000 | (0x02000000 if is_dir else 0)
     share = 0x00000001 | 0x00000002 | 0x00000004
+    read_control = 0x00020000
     write_dac = 0x00040000
     write_owner = 0x00080000
+    error_access_denied = 5
+    error_invalid_owner = 1307
     error_privilege_not_held = 1314
     error_not_supported = 50
     error_invalid_function = 1
@@ -589,15 +599,17 @@ def _win32_protect_private_path(target: str, *, is_dir: bool = False) -> None:
     handle = None
     try:
         include_owner = True
+        # SetSecurityInfo requires READ_CONTROL alongside WRITE_DAC when
+        # rewriting a protected DACL on Windows.
         handle = kernel32.CreateFileW(
-            target, write_dac | write_owner, share, None, 3, flags, None
+            target, read_control | write_dac | write_owner, share, None, 3, flags, None
         )
         if handle is None or handle == invalid_handle:
             open_err = _win32_last_error(ctypes)
-            if open_err == error_privilege_not_held:
+            if open_err in {error_access_denied, error_privilege_not_held}:
                 include_owner = False
                 handle = kernel32.CreateFileW(
-                    target, write_dac, share, None, 3, flags, None
+                    target, read_control | write_dac, share, None, 3, flags, None
                 )
                 if handle is None or handle == invalid_handle:
                     open_err = _win32_last_error(ctypes)
@@ -609,23 +621,30 @@ def _win32_protect_private_path(target: str, *, is_dir: bool = False) -> None:
                     return
                 raise OSError(open_err, "CreateFileW failed")
 
+        # Write protected DACL independently before best-effort owner alignment
+        # so elevated tokens without SeRestorePrivilege never fail the DACL write.
         dacl_info = 0x00000004 | 0x80000000
-        if include_owner:
-            status = advapi32.SetSecurityInfo(
-                handle, 1, 0x00000001 | dacl_info, user_sid, None, new_dacl, None
-            )
-            if status == error_privilege_not_held:
-                status = advapi32.SetSecurityInfo(
-                    handle, 1, dacl_info, None, None, new_dacl, None
-                )
-        else:
-            status = advapi32.SetSecurityInfo(
-                handle, 1, dacl_info, None, None, new_dacl, None
-            )
+        status = advapi32.SetSecurityInfo(
+            handle, 1, dacl_info, None, None, new_dacl, None
+        )
         if status in {error_not_supported, error_invalid_function}:
             return
         if status != 0:
             raise OSError(status, "SetSecurityInfo failed")
+
+        if include_owner:
+            owner_status = advapi32.SetSecurityInfo(
+                handle, 1, 0x00000001, user_sid, None, None, None
+            )
+            if owner_status not in {
+                0,
+                error_access_denied,
+                error_invalid_owner,
+                error_privilege_not_held,
+                error_not_supported,
+                error_invalid_function,
+            }:
+                raise OSError(owner_status, "SetSecurityInfo owner failed")
     finally:
         if handle is not None:
             kernel32.CloseHandle(handle)
@@ -654,7 +673,7 @@ def _win32_current_user_owns(target: str) -> bool:
         )
         if sids is None:
             return False
-        user_sid, token_owner_sid, system_sid, _keepalive = sids
+        user_sid, token_owner_sid, system_sid, admins_sid, _keepalive = sids
 
         invalid_handle = ctypes.c_void_p(-1).value
         flags = 0x00000080 | 0x00200000 | 0x02000000
@@ -692,9 +711,14 @@ def _win32_current_user_owns(target: str) -> bool:
         try:
             if not owner_sid.value:
                 return False
-            owner_matches = bool(advapi32.EqualSid(owner_sid, user_sid)) or (
-                token_owner_sid is not None
-                and bool(advapi32.EqualSid(owner_sid, token_owner_sid))
+            owner_matches = (
+                bool(advapi32.EqualSid(owner_sid, user_sid))
+                or (
+                    token_owner_sid is not None
+                    and bool(advapi32.EqualSid(owner_sid, token_owner_sid))
+                )
+                or bool(advapi32.EqualSid(owner_sid, system_sid))
+                or bool(advapi32.EqualSid(owner_sid, admins_sid))
             )
             if not owner_matches:
                 return False

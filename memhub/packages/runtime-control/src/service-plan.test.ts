@@ -384,6 +384,96 @@ describe("user service plans", () => {
     expect(plan.blocked_reason).toBe("macos_user_id_required");
   });
 
+  describe("proxy environment forwarding", () => {
+    it("forwards present proxy env vars into LaunchAgent plist with XML escaping", () => {
+      const layout = runtimeInstallLayout({
+        platform: "darwin",
+        home: "/Users/example",
+        installRoot:
+          "/Users/example/Library/Application Support/Memory Cloud/current",
+      });
+      const env = {
+        HTTP_PROXY: "http://user:p&ss<1>@proxy.example:8080",
+        HTTPS_PROXY: "https://proxy.example:8443",
+        ALL_PROXY: "socks5://127.0.0.1:1080",
+        NO_PROXY: "localhost,127.0.0.1",
+        http_proxy: "http://lower.example:8080",
+        no_proxy: ".internal",
+      };
+      const plan = planUserService(layout, { uid: 501, environment: env });
+      const content = plan.service_file?.content ?? "";
+      expect(content).toContain(
+        "<key>HTTP_PROXY</key><string>http://user:p&amp;ss&lt;1&gt;@proxy.example:8080</string>",
+      );
+      expect(content).toContain(
+        "<key>HTTPS_PROXY</key><string>https://proxy.example:8443</string>",
+      );
+      expect(content).toContain(
+        "<key>ALL_PROXY</key><string>socks5://127.0.0.1:1080</string>",
+      );
+      expect(content).toContain(
+        "<key>NO_PROXY</key><string>localhost,127.0.0.1</string>",
+      );
+      expect(content).toContain(
+        "<key>http_proxy</key><string>http://lower.example:8080</string>",
+      );
+      expect(content).toContain("<key>no_proxy</key><string>.internal</string>");
+      expect(content).not.toContain("<key>https_proxy</key>");
+      expect(content).not.toContain("<key>all_proxy</key>");
+      // Migration set includes both the current proxy shape and the no-proxy base shape.
+      const prior = priorLaunchAgentDeclarations(layout, env);
+      expect(prior).toContain(content);
+      expect(prior).toContain(
+        planUserService(layout, { uid: 501, environment: {} }).service_file
+          ?.content,
+      );
+    });
+
+    it("forwards present proxy env vars into systemd unit with escaping", () => {
+      const layout = runtimeInstallLayout({
+        platform: "linux",
+        home: "/home/example",
+        installRoot: "/home/example/.local/share/memcloud/current",
+      });
+      const env = {
+        HTTPS_PROXY: 'http://user:p%40ss"w\\d@proxy.example:8080',
+        all_proxy: "socks5://127.0.0.1:1080",
+        NO_PROXY: "localhost,127.0.0.1",
+      };
+      const plan = planUserService(layout, { environment: env });
+      const content = plan.service_file?.content ?? "";
+      expect(content).toContain(
+        'Environment="HTTPS_PROXY=http://user:p%%40ss\\"w\\\\d@proxy.example:8080"',
+      );
+      expect(content).toContain(
+        'Environment="all_proxy=socks5://127.0.0.1:1080"',
+      );
+      expect(content).toContain(
+        'Environment="NO_PROXY=localhost,127.0.0.1"',
+      );
+      expect(content).not.toContain('Environment="HTTP_PROXY=');
+    });
+
+    it("omits proxy env vars when unset or blank", () => {
+      const macPlan = planUserService(
+        runtimeInstallLayout({
+          platform: "darwin",
+          home: "/Users/example",
+          installRoot:
+            "/Users/example/Library/Application Support/Memory Cloud/current",
+        }),
+        {
+          uid: 501,
+          environment: { HTTP_PROXY: "   ", HTTPS_PROXY: "bad\nvalue" },
+        },
+      );
+      expect(macPlan.service_file?.content).not.toContain("HTTP_PROXY");
+      expect(macPlan.service_file?.content).not.toContain("HTTPS_PROXY");
+      expect(macPlan.service_file?.content).not.toContain("ALL_PROXY");
+      expect(macPlan.service_file?.content).not.toContain("NO_PROXY");
+    });
+  });
+
   describe("isolated hourly installs", () => {
     const INSTANCE = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b";
 

@@ -179,15 +179,28 @@ describe("fs-security", () => {
           stderr: "",
         };
       }
+      if (command === "icacls" && args[1] === "/inheritance:r") {
+        expect(args[0]).toBe(path.win32.resolve(dir));
+        expect(args).toContain("/remove:d");
+        expect(args).toContain(`*${userSid}`);
+        expect(args).toContain("*S-1-5-18");
+        expect(args).toContain("/grant:r");
+        expect(args).toContain(`*${userSid}:(OI)(CI)F`);
+        expect(args).toContain("*S-1-5-18:(OI)(CI)F");
+        expect(args.at(-1)).toBe("/L");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (command === "icacls" && args[1] === "/setowner") {
+        expect(args[3]).toBe("/L");
+        return { code: 0, stdout: "", stderr: "" };
+      }
       if (command === "icacls" && args[1] === "/save") {
+        expect(args[3]).toBe("/L");
         await writeFile(
           args[2],
           Buffer.from(`\uFEFF${currentSddl}`, "utf16le"),
         );
         return { code: 0, stdout: "", stderr: "" };
-      }
-      if (command === "powershell.exe") {
-        return { code: 0, stdout: `${userSid}\r\n`, stderr: "" };
       }
       return { code: 1, stdout: "", stderr: "unexpected" };
     });
@@ -196,9 +209,22 @@ describe("fs-security", () => {
       platform: "win32",
       runWindowsCommand: runner,
     });
-    expect(commands.some((c) => c.command === "powershell.exe")).toBe(true);
+    expect(commands.some((c) => c.command === "powershell.exe")).toBe(false);
+    expect(
+      commands.some(
+        (c) => c.command === "icacls" && c.args[1] === "/restore",
+      ),
+    ).toBe(false);
+    expect(
+      commands.some(
+        (c) => c.command === "icacls" && c.args[1] === "/inheritance:r",
+      ),
+    ).toBe(true);
     expect(
       commands.some((c) => c.command === "icacls" && c.args[1] === "/save"),
+    ).toBe(true);
+    expect(
+      commands.some((c) => c.command === "icacls" && c.args[1] === "/setowner"),
     ).toBe(true);
 
     // Reject inherited ACE by default, allow when allowInheritedFromPrivateParent is set

@@ -526,14 +526,16 @@ export function planUserService(
     xdgConfigHome?: string;
     localAppData?: string;
     userId?: string;
+    environment?: NodeJS.ProcessEnv;
   } = {},
 ): RuntimeServicePlan {
+  const environment = options.environment ?? process.env;
   if (layout.platform === "win32") {
     return windowsTaskPlan(layout, options.localAppData, options.userId);
   }
   return layout.platform === "darwin"
-    ? launchAgentPlan(layout, options.uid)
-    : systemdPlan(layout, options.xdgConfigHome);
+    ? launchAgentPlan(layout, options.uid, environment)
+    : systemdPlan(layout, options.xdgConfigHome, environment);
 }
 
 export const WINDOWS_TASK_NAME = "\\MemoryCloud\\Runtime";
@@ -757,6 +759,7 @@ function serviceLabelFor(
 function launchAgentPlan(
   layout: RuntimeInstallLayout,
   uid: number | undefined,
+  environment: NodeJS.ProcessEnv = process.env,
 ): RuntimeServicePlan {
   if (!Number.isSafeInteger(uid) || (uid ?? 0) < 1) {
     return blocked(layout, "macos_user_id_required", RUNTIME_SERVICE_ID);
@@ -774,7 +777,12 @@ function launchAgentPlan(
   // preserves them with the rest of the user's data, and so a custom data
   // instance keeps its own logs instead of sharing the daily home.
   const logDirectory = path.posix.join(layout.dataDir, "logs");
-  const content = launchAgentDeclaration(layout, serviceId, target);
+  const content = launchAgentDeclaration(
+    layout,
+    serviceId,
+    target,
+    environment,
+  );
   return ready(layout, serviceId, target, content, logDirectory, {
     install: [["launchctl", "bootstrap", domain, target]],
     start: [["launchctl", "bootstrap", domain, target]],
@@ -788,6 +796,7 @@ function launchAgentDeclaration(
   layout: RuntimeInstallLayout,
   serviceId: string,
   serviceFile: string,
+  environment: NodeJS.ProcessEnv = {},
 ): string {
   // Deliberately NO StandardOutPath/StandardErrorPath. launchd would hold that
   // descriptor, and a descriptor launchd holds cannot be rotated: renaming the
@@ -801,7 +810,7 @@ function launchAgentDeclaration(
 <plist version="1.0"><dict>
 <key>Label</key><string>${serviceId}</string>
 <key>ProgramArguments</key><array><string>${xml(layout.nodeCommand)}</string><string>${xml(layout.runtimeEntry)}</string><string>serve</string></array>
-<key>EnvironmentVariables</key><dict>${environmentEntries(layout, xml, serviceFile)}</dict>
+<key>EnvironmentVariables</key><dict>${environmentEntries(layout, xml, serviceFile, environment)}</dict>
 <key>KeepAlive</key><dict><key>PathState</key><dict><key>${xml(runtimeServiceEnableMarkerPath(layout.dataDir))}</key><true/></dict></dict><key>ProcessType</key><string>Interactive</string>
 ${redirects}</dict></plist>
 `;
@@ -816,6 +825,7 @@ ${redirects}</dict></plist>
  */
 export function priorLaunchAgentDeclarations(
   layout: RuntimeInstallLayout,
+  environment: NodeJS.ProcessEnv = process.env,
 ): string[] {
   if (layout.platform !== "darwin") return [];
   // Two shipped shapes must migrate, not be refused as "user modified":
@@ -832,7 +842,18 @@ export function priorLaunchAgentDeclarations(
     `${serviceId}.plist`,
   );
   const buildShapes = (variant: RuntimeInstallLayout): string[] => {
-    const current = launchAgentDeclaration(variant, serviceId, serviceFile);
+    const current = launchAgentDeclaration(
+      variant,
+      serviceId,
+      serviceFile,
+      environment,
+    );
+    const withoutProxy = launchAgentDeclaration(
+      variant,
+      serviceId,
+      serviceFile,
+      {},
+    );
     const legacy = legacyLaunchAgentDeclaration(variant, serviceId);
     // Shape 2: the same declaration plus the two redirect keys launchd used to
     // own. Built by inserting the keys rather than re-deriving, so it stays
@@ -844,7 +865,7 @@ export function priorLaunchAgentDeclarations(
 <key>StandardErrorPath</key><string>${xml(path.posix.join(logs, "service-error.log"))}</string>
 </dict></plist>`,
     );
-    return [current, legacy, withRedirects];
+    return [current, withoutProxy, legacy, withRedirects];
   };
   const shapes = buildShapes(layout);
   const legacyCoreCommand = path.posix.join(
@@ -865,10 +886,16 @@ export function priorLaunchAgentDeclarations(
 export function priorSystemdDeclarations(
   layout: RuntimeInstallLayout,
   xdgConfigHome?: string,
+  environment: NodeJS.ProcessEnv = process.env,
 ): string[] {
   if (layout.platform !== "linux") return [];
-  const current = systemdPlan(layout, xdgConfigHome).service_file?.content;
-  const shapes = current ? [current] : [];
+  const current = systemdPlan(layout, xdgConfigHome, environment).service_file
+    ?.content;
+  const withoutProxy = systemdPlan(layout, xdgConfigHome, {}).service_file
+    ?.content;
+  const shapes = [current, withoutProxy].filter(
+    (entry): entry is string => entry !== undefined,
+  );
   const legacyCoreCommand = path.posix.join(
     path.posix.dirname(layout.coreCommand),
     "one-memory",
@@ -877,8 +904,15 @@ export function priorSystemdDeclarations(
     const legacy = systemdPlan(
       { ...layout, coreCommand: legacyCoreCommand },
       xdgConfigHome,
+      environment,
+    ).service_file?.content;
+    const legacyWithoutProxy = systemdPlan(
+      { ...layout, coreCommand: legacyCoreCommand },
+      xdgConfigHome,
+      {},
     ).service_file?.content;
     if (legacy) shapes.push(legacy);
+    if (legacyWithoutProxy) shapes.push(legacyWithoutProxy);
   }
   return [...new Set(shapes)];
 }
@@ -902,9 +936,35 @@ function legacyLaunchAgentDeclaration(
 `;
 }
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+] as const;
+
+function proxyEnvironmentEntries(
+  environment: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const key of PROXY_ENV_KEYS) {
+    const value = environment[key];
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed === "" || /[\0\r\n]/.test(trimmed)) continue;
+    result[key] = trimmed;
+  }
+  return result;
+}
+
 function systemdPlan(
   layout: RuntimeInstallLayout,
   xdgConfigHome: string | undefined,
+  environment: NodeJS.ProcessEnv = process.env,
 ): RuntimeServicePlan {
   const config = path.posix.resolve(
     xdgConfigHome?.trim() || path.posix.join(layout.home, ".config"),
@@ -922,7 +982,7 @@ Description=Memory Cloud Runtime
 Type=simple
 UMask=0077
 ExecStart=${systemdWord(layout.nodeCommand)} ${systemdWord(layout.runtimeEntry)} serve
-${environmentLines(layout)}
+${environmentLines(layout, environment)}
 Restart=on-failure
 RestartSec=2
 
@@ -944,11 +1004,16 @@ WantedBy=default.target
   });
 }
 
-function runtimeEnvironment(layout: RuntimeInstallLayout, serviceDir?: string) {
+function runtimeEnvironment(
+  layout: RuntimeInstallLayout,
+  serviceDir?: string,
+  environment: NodeJS.ProcessEnv = {},
+) {
   return {
     HOME: layout.home,
     ...(layout.platform === "win32" ? { USERPROFILE: layout.home } : {}),
     ...legacyRuntimeEnvironment(layout),
+    ...proxyEnvironmentEntries(environment),
     ONE_MEMORY_HOST_HOME: layout.home,
     ONE_MEMORY_SERVICE_OWNER_FILE: runtimeServiceOwnerPath(layout.dataDir),
     ONE_MEMORY_SERVICE_ENABLE_MARKER: runtimeServiceEnableMarkerPath(
@@ -996,9 +1061,10 @@ function environmentEntries(
   layout: RuntimeInstallLayout,
   escapeValue: (value: string) => string,
   serviceFile: string,
+  environment: NodeJS.ProcessEnv = {},
 ): string {
   return Object.entries({
-    ...runtimeEnvironment(layout),
+    ...runtimeEnvironment(layout, undefined, environment),
     ONE_MEMORY_SERVICE_FILE: serviceFile,
   })
     .map(
@@ -1008,15 +1074,18 @@ function environmentEntries(
     .join("");
 }
 
-function environmentLines(layout: RuntimeInstallLayout): string {
-  return Object.entries(runtimeEnvironment(layout))
+function environmentLines(
+  layout: RuntimeInstallLayout,
+  environment: NodeJS.ProcessEnv = {},
+): string {
+  return Object.entries(runtimeEnvironment(layout, undefined, environment))
     .map(([key, value]) => `Environment=${systemdWord(`${key}=${value}`)}`)
     .join("\n");
 }
 
 function systemdWord(value: string): string {
   if (/\0|\r|\n/.test(value)) throw new Error("runtime_service_path_invalid");
-  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%")}"`;
 }
 
 function xml(value: string): string {

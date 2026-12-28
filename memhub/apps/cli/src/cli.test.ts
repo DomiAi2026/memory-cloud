@@ -1477,6 +1477,81 @@ describe("public One Memory CLI", () => {
     );
   });
 
+  it("bakes default primary and fallback release manifest URLs into upgrade", async () => {
+    const resolveRelease = vi.fn(async () => {
+      throw new Error("stop_after_resolve");
+    });
+    const streams = captureStreams();
+    try {
+      expect(
+        await productRun(
+          [
+            "upgrade",
+            "--home",
+            "/tmp/upgrade-default-home",
+            "--install-root",
+            "/tmp/upgrade-default-install",
+            "--json",
+          ],
+          {},
+          { resolveRuntimeRelease: resolveRelease as never },
+        ),
+      ).toBe(1);
+    } finally {
+      streams.restore();
+    }
+    expect(resolveRelease).toHaveBeenCalledWith(
+      expect.objectContaining({
+        manifestUrl:
+          "https://dl.memcloud.app/releases/latest/release-manifest.json",
+        fallbackManifestUrls: [
+          "https://www.memcloud.app/releases/latest/release-manifest.json",
+        ],
+      }),
+    );
+  });
+
+  it("lets MEMCLOUD_RELEASE_MANIFEST_URL override the default upgrade manifest URL", async () => {
+    const resolveRelease = vi.fn(
+      async (_options: {
+        manifestUrl: string;
+        fallbackManifestUrls?: readonly string[];
+      }) => {
+        throw new Error("stop_after_resolve");
+      },
+    );
+    const streams = captureStreams();
+    try {
+      expect(
+        await productRun(
+          [
+            "upgrade",
+            "--home",
+            "/tmp/upgrade-override-home",
+            "--install-root",
+            "/tmp/upgrade-override-install",
+            "--json",
+          ],
+          {
+            MEMCLOUD_RELEASE_MANIFEST_URL:
+              "https://custom.example.test/release-manifest.json",
+          },
+          { resolveRuntimeRelease: resolveRelease as never },
+        ),
+      ).toBe(1);
+    } finally {
+      streams.restore();
+    }
+    expect(resolveRelease).toHaveBeenCalledWith(
+      expect.objectContaining({
+        manifestUrl: "https://custom.example.test/release-manifest.json",
+      }),
+    );
+    expect(
+      resolveRelease.mock.calls[0]?.[0]?.fallbackManifestUrls,
+    ).toBeUndefined();
+  });
+
   it("downloads a remote Runtime only for --yes and cleans its temporary directory", async () => {
     const cleanup = vi.fn(async () => undefined);
     const acquireRelease = vi.fn(async () => ({
@@ -3391,6 +3466,51 @@ describe("service lifecycle failure and data-safety contract", () => {
       status: "error",
       code: "runtime_service_activation_unverified",
       exit_code: 1,
+    });
+    expect(lifecycleMocks.rollbackPreparedServiceInstall).toHaveBeenCalledOnce();
+
+    // Pre-existing managed service must NOT be uninstalled on activation timeout.
+    lifecycleMocks.rollbackPreparedServiceInstall.mockClear();
+    lifecycleMocks.prepareServiceInstall.mockResolvedValueOnce({
+      layout: {} as never,
+      options: {} as never,
+      mode: "direct" as const,
+      previouslyEnabled: true,
+      previouslyInstalled: true,
+    } as never);
+    const streams2 = captureStreams();
+    let code2: number;
+    try {
+      code2 = await run(
+        ["service-install", ...serviceArgs, "--yes", "--data-dir", "/tmp/data"],
+        {},
+        { waitForRuntimeReady: async () => false },
+      );
+    } finally {
+      streams2.restore();
+    }
+    expect(code2!).toBe(1);
+    expect(
+      lifecycleMocks.rollbackPreparedServiceInstall,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("accepts optional --yes/-y flag on memcloud stop", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "cli-stop-yes-"));
+    const streams = captureStreams();
+    let code: number;
+    try {
+      code = await run(["stop", "--yes", "--json"], {
+        ONE_MEMORY_DATA_DIR: dataDir,
+      });
+    } finally {
+      streams.restore();
+    }
+    expect(code!).toBe(0);
+    expect(JSON.parse(streams.stdout())).toMatchObject({
+      schema_version: 1,
+      product: PRODUCT,
+      command: "stop",
     });
   });
 

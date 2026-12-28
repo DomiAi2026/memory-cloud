@@ -1061,6 +1061,7 @@ def _make_hermes_fake_windll(
         ace_buffers.append(buf)
 
     set_calls = []
+    create_calls = []
     dacl_sentinel = ctypes.create_string_buffer(8)
     sec_desc_sentinel = ctypes.create_string_buffer(8)
     token_sentinel = ctypes.c_void_p(0x1_0000_0100)
@@ -1082,6 +1083,7 @@ def _make_hermes_fake_windll(
         return ctypes.c_void_p(0x1_0000_0001).value
 
     def _create_file_w(path, access, share, sec, disp, flags, tmpl):
+        create_calls.append((path, access, flags))
         return file_sentinel.value
 
     def _close_handle(h):
@@ -1106,7 +1108,8 @@ def _make_hermes_fake_windll(
         return 1
 
     def _create_well_known_sid(sid_type, dom, buf, len_ptr):
-        ctypes.memmove(buf, sys_sid_buf, 8)
+        src = admin_sid_buf if sid_type == 26 else sys_sid_buf
+        ctypes.memmove(buf, src, 8)
         return 1
 
     def _addr(val):
@@ -1179,63 +1182,68 @@ def _make_hermes_fake_windll(
         return kernel32 if name == "kernel32" else advapi32
 
     keepalive = (user_sid_buf, admin_sid_buf, sys_sid_buf, other_sid_buf, ace_buffers, dacl_sentinel, sec_desc_sentinel)
-    return _windll, set_calls, keepalive
+    return _windll, set_calls, create_calls, keepalive
 
 
 def test_win32_acl_ctypes_signatures_and_verification(monkeypatch, tmp_path):
     import ctypes
+    from unittest.mock import patch
     import hermes_hy_memory.provider as provider_mod
 
     target = tmp_path / "secret.json"
     target.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(provider_mod.os, "name", "nt")
 
-    # 1. Valid protected DACL with TokenUser owner -> True
-    windll, _calls, _ka = _make_hermes_fake_windll(owner_tag="user", ace_tags=("user", "system"))
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is True
+    with patch.object(provider_mod.os, "name", "nt"):
+        # 1. Valid protected DACL with TokenUser owner -> True
+        windll, _calls, _cc, _ka = _make_hermes_fake_windll(owner_tag="user", ace_tags=("user", "system"))
+        monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+        assert provider_mod._win32_current_user_owns(str(target)) is True
 
-    # 2. Elevated TokenOwner (BUILTIN\Administrators) -> True
-    windll, _calls, _ka = _make_hermes_fake_windll(owner_tag="admin", ace_tags=("user", "system"))
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is True
+        # 2. Elevated TokenOwner (BUILTIN\Administrators) and SYSTEM owners -> True even if unelevated
+        for owner_tag in ("admin", "system"):
+            windll, _calls, _cc, _ka = _make_hermes_fake_windll(owner_tag=owner_tag, ace_tags=("user", "system"))
+            monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+            assert provider_mod._win32_current_user_owns(str(target)) is True
 
-    # 3. Foreign owner -> False
-    windll, _calls, _ka = _make_hermes_fake_windll(owner_tag="other", ace_tags=("user", "system"))
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is False
+        # 3. Foreign owner -> False
+        windll, _calls, _cc, _ka = _make_hermes_fake_windll(owner_tag="other", ace_tags=("user", "system"))
+        monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+        assert provider_mod._win32_current_user_owns(str(target)) is False
 
-    # 4. Unprotected DACL -> False
-    windll, _calls, _ka = _make_hermes_fake_windll(dacl_protected=False, ace_tags=("user", "system"))
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is False
+        # 4. Unprotected DACL -> False
+        windll, _calls, _cc, _ka = _make_hermes_fake_windll(dacl_protected=False, ace_tags=("user", "system"))
+        monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+        assert provider_mod._win32_current_user_owns(str(target)) is False
 
-    # 5. Foreign ACE (e.g. Everyone) -> False
-    windll, _calls, _ka = _make_hermes_fake_windll(ace_tags=("user", "system", "other"))
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is False
+        # 5. Foreign ACE (e.g. Everyone) -> False
+        windll, _calls, _cc, _ka = _make_hermes_fake_windll(ace_tags=("user", "system", "other"))
+        monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+        assert provider_mod._win32_current_user_owns(str(target)) is False
 
-    # 6. FAT32 ERROR_NOT_SUPPORTED (50) -> fail closed False
-    windll, _calls, _ka = _make_hermes_fake_windll(get_sec_status=50)
-    monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    assert provider_mod._win32_current_user_owns(str(target)) is False
+        # 6. FAT32 ERROR_NOT_SUPPORTED (50) -> fail closed False
+        windll, _calls, _cc, _ka = _make_hermes_fake_windll(get_sec_status=50)
+        monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
+        assert provider_mod._win32_current_user_owns(str(target)) is False
 
 
 def test_win32_persist_seen_memory_ids_applies_protected_acl(monkeypatch, tmp_path):
     import ctypes
+    from unittest.mock import patch
     import hermes_hy_memory.provider as provider_mod
 
-    windll, set_calls, _ka = _make_hermes_fake_windll(set_sec_statuses=[1314, 0, 0])
+    # Two-step: dir sets DACL (0), OWNER (5 tolerated); temp file sets DACL (0), OWNER (1314 tolerated).
+    windll, set_calls, create_calls, _ka = _make_hermes_fake_windll(set_sec_statuses=[0, 5, 0, 1314])
     monkeypatch.setattr(ctypes, "WinDLL", windll, raising=False)
-    monkeypatch.setattr(provider_mod.os, "name", "nt")
 
     p = HyMemoryProvider()
     p._seen_path = str(tmp_path / ".one-memory" / "hy-memory-seen.json")
     p._seen_memory_ids = {"bucket": {"mem-1"}}
-    p._persist_seen_memory_ids()
+    with patch.object(provider_mod.os, "name", "nt"):
+        p._persist_seen_memory_ids()
 
-    # Dir tried OWNER+DACL (1314) -> fell back to DACL-only (0), then temp file set OWNER+DACL (0)
-    assert len(set_calls) == 3
-    assert set_calls[0][0] & 0x80000005 == 0x80000005  # OWNER | DACL | PROTECTED_DACL
-    assert set_calls[1][0] == 0x80000004  # DACL | PROTECTED_DACL fallback
-    assert set_calls[2][0] == 0x80000005  # temp file OWNER | DACL | PROTECTED_DACL
+    assert len(create_calls) == 2
+    assert create_calls[0][1] & 0x00020000  # READ_CONTROL required by SetSecurityInfo
+    assert create_calls[0][1] & 0x00040000  # WRITE_DAC
+    assert [call[0] for call in set_calls] == [0x80000004, 0x00000001, 0x80000004, 0x00000001]
+    assert set_calls[2][0] == 0x80000004  # temp file DACL | PROTECTED_DACL
+    assert set_calls[3][0] == 0x00000001  # temp file best-effort OWNER

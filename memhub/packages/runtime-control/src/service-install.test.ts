@@ -751,6 +751,58 @@ describe("user service installation", () => {
     expect(commands).toContainEqual(["systemctl", "--user", "daemon-reload"]);
     expect(commands).toContainEqual(plan.commands.restart[0]);
   });
+
+  it("deletes a newly created Windows task when schtasks /Run fails and uninstalls orphaned tasks without xml", async () => {
+    if (process.platform === "win32") return;
+    const home = await mkdtemp(path.join(tmpdir(), "om-win-task-rollback-"));
+    const layout = runtimeInstallLayout({
+      platform: "win32",
+      home,
+      installRoot: path.join(home, "runtime"),
+    });
+    await writeRuntimeFiles(layout);
+    const commands: string[][] = [];
+    const options = {
+      platform: "win32" as const,
+      inspectWindowsState: async () => ({ code: 1, stdout: "" }),
+      runCommand: async (command: readonly string[]) => {
+        commands.push([...command]);
+        if (command[0] === "schtasks" && command[1] === "/Run") {
+          throw new Error("ERROR_NO_SUCH_LOGON_SESSION");
+        }
+      },
+    };
+    await expect(installManagedService(layout, options)).rejects.toThrow(
+      "runtime_service_command_failed",
+    );
+    const endIdx = commands.findIndex(
+      (c) => c[0] === "schtasks" && c[1] === "/End",
+    );
+    const deleteIdx = commands.findIndex(
+      (c) => c[0] === "schtasks" && c[1] === "/Delete",
+    );
+    expect(endIdx).toBeGreaterThanOrEqual(0);
+    expect(deleteIdx).toBeGreaterThan(endIdx);
+
+    // uninstallUserService removes an orphaned managed task even if memcloud.task.xml is gone.
+    const plan = planUserService(layout, { userId: "S-1-5-21-1-2-3-1000" });
+    const uninstallCommands: string[][] = [];
+    await expect(
+      uninstallUserService(layout, {
+        platform: "win32",
+        inspectRegistration: async () => "managed" as const,
+        inspectWindowsTaskRunning: async () => false,
+        inspectWindowsState: async () => ({ code: 1, stdout: "" }),
+        runCommand: async (command: readonly string[]) => {
+          uninstallCommands.push([...command]);
+        },
+      }),
+    ).resolves.toBe("removed");
+    expect(uninstallCommands).toEqual([
+      ...plan.commands.stop,
+      ...plan.commands.uninstall,
+    ]);
+  });
 });
 
 async function writeRuntimeFiles(

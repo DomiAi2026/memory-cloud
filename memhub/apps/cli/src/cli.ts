@@ -433,9 +433,16 @@ const embeddedReleaseManifestTemplate =
     ? __MEMHUB_DEFAULT_RELEASE_MANIFEST_URL_TEMPLATE__.trim()
     : "";
 
+const DEFAULT_UPGRADE_RELEASE_MANIFEST_URL =
+  "https://dl.memcloud.app/releases/latest/release-manifest.json";
+const DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS = [
+  "https://www.memcloud.app/releases/latest/release-manifest.json",
+] as const;
+
 async function selectInstallSource(
   parsed: ReturnType<typeof parseInstallOptions> & object,
   environment: NodeJS.ProcessEnv,
+  options?: { useDefaultUpgradeManifest?: boolean },
 ): Promise<InstallSourceSelection> {
   if (
     parsed.sourceExplicit ||
@@ -456,18 +463,30 @@ async function selectInstallSource(
   const template =
     environment.MEMHUB_RELEASE_MANIFEST_URL_TEMPLATE?.trim() ||
     embeddedReleaseManifestTemplate;
-  if (!explicitManifestUrl && !template) {
-    throw new Error("release_manifest_url_unavailable");
-  }
+  const usingDefaultUpgradeManifest =
+    !explicitManifestUrl &&
+    !template &&
+    options?.useDefaultUpgradeManifest === true;
   const manifestUrl =
     explicitManifestUrl ??
-    template.replaceAll("{version}", RUNTIME_RELEASE_VERSION);
+    (template
+      ? template.replaceAll("{version}", RUNTIME_RELEASE_VERSION)
+      : usingDefaultUpgradeManifest
+        ? DEFAULT_UPGRADE_RELEASE_MANIFEST_URL
+        : undefined);
+  if (!manifestUrl) {
+    throw new Error("release_manifest_url_unavailable");
+  }
+  const envFallbackManifestUrls = parseFallbackManifestUrls(
+    environment.MEMCLOUD_RELEASE_FALLBACK_MANIFEST_URLS ??
+      environment.MEMHUB_RELEASE_FALLBACK_MANIFEST_URLS,
+  );
   const fallbackManifestUrls = parsed.releaseManifestUrl
     ? undefined
-    : parseFallbackManifestUrls(
-        environment.MEMCLOUD_RELEASE_FALLBACK_MANIFEST_URLS ??
-          environment.MEMHUB_RELEASE_FALLBACK_MANIFEST_URLS,
-      );
+    : envFallbackManifestUrls ??
+      (usingDefaultUpgradeManifest
+        ? DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS
+        : undefined);
   const allowedHosts = parseAllowedReleaseHosts(
     environment.MEMHUB_RELEASE_ALLOWED_HOSTS,
   );
@@ -1224,7 +1243,7 @@ async function runCommand(
         if (winRestarted === "restarted") {
           const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
           const ready = previousInstanceId
-            ? await readyFn(config.dataDir, 45_000, {
+            ? await readyFn(config.dataDir, defaultRuntimeReadyTimeoutMs(), {
                 previousInstanceId,
                 requireNewInstance: true,
               })
@@ -1268,7 +1287,7 @@ async function runCommand(
           // reproduce the "started but nothing answers" split.
           const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
           const ready = previousInstanceId
-            ? await readyFn(config.dataDir, 45_000, {
+            ? await readyFn(config.dataDir, defaultRuntimeReadyTimeoutMs(), {
                 previousInstanceId,
                 requireNewInstance: true,
               })
@@ -1447,7 +1466,10 @@ async function runCommand(
     return 0;
   }
   if (command === "stop") {
-    if (arguments_.length !== (asJson ? 2 : 1)) return usage();
+    const stopArgs = arguments_
+      .slice(1)
+      .filter((arg) => arg !== "--yes" && arg !== "-y");
+    if (stopArgs.length !== (asJson ? 1 : 0)) return usage();
     const config = resolveRuntimeCliConfig(environment, process.argv[1]);
     const enableSnapshot = await setManagedServiceEnabled(
       config.dataDir,
@@ -2802,22 +2824,36 @@ async function runCommand(
           xdgConfigHome: options.values.get("xdg-config-home"),
           localAppData: environment.LOCALAPPDATA,
         }).catch(() => undefined);
-        return applyPreparedServiceInstall(prepared);
-      })
-      .then(async (plan) => {
+        const appliedPlan = await applyPreparedServiceInstall(prepared);
         // Registration is not activation. `launchctl bootstrap`/`systemctl
         // enable --now` can return success while the managed Runtime is still
         // starting or has already failed. Require the same verified identity
         // probe used by start/restart/install/upgrade before reporting success.
         const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
         const ready = previousInstanceId
-          ? await readyFn(layout.dataDir, 45_000, {
+          ? await readyFn(layout.dataDir, defaultRuntimeReadyTimeoutMs(), {
               previousInstanceId,
               requireNewInstance: true,
             })
           : await readyFn(layout.dataDir);
-        if (!ready) throw new Error("runtime_service_activation_unverified");
-        return plan;
+        if (!ready) {
+          const migration = await runtimeMigrationBlock(
+            layout.dataDir,
+            "service-install",
+          );
+          if (
+            !migration &&
+            prepared.mode === "direct" &&
+            prepared.previouslyInstalled !== true
+          ) {
+            await rollbackPreparedServiceInstall(
+              prepared,
+              async () => undefined,
+            ).catch(() => undefined);
+          }
+          throw new Error("runtime_service_activation_unverified");
+        }
+        return appliedPlan;
       })
       .catch(async (error: unknown) => {
         const migration =
@@ -3391,7 +3427,7 @@ async function runCommand(
         });
       }
       process.stdout.write(
-        `${JSON.stringify({ command: "uninstall", state: "cli_links_removed", cli: results, data_preserved: true, apply: true, next_step: "如需卸载 App，请将 MemHub 拖到废纸篓。" }, null, 2)}\n`,
+        `${JSON.stringify({ command: "uninstall", state: "cli_links_removed", cli: results, data_preserved: true, apply: true, next_step: "如需卸载 App，请将 Memory Cloud 拖到废纸篓。" }, null, 2)}\n`,
       );
       return EXIT_OK;
     }
@@ -3730,12 +3766,24 @@ async function runConnectCommand(options: {
           });
           await applyPreparedServiceInstall(prepared);
           const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
-          return previousInstanceId
-            ? await readyFn(config.dataDir, 45_000, {
+          const ready = previousInstanceId
+            ? await readyFn(config.dataDir, defaultRuntimeReadyTimeoutMs(), {
                 previousInstanceId,
                 requireNewInstance: true,
               })
             : await readyFn(config.dataDir);
+          if (
+            !ready &&
+            prepared.mode === "direct" &&
+            prepared.previouslyInstalled !== true &&
+            !(await runtimeMigrationBlock(config.dataDir, "connect"))
+          ) {
+            await rollbackPreparedServiceInstall(
+              prepared,
+              async () => undefined,
+            ).catch(() => undefined);
+          }
+          return ready;
         },
         { enabled: !json },
       );
@@ -4576,6 +4624,7 @@ function parseCloudCommand(
     const sourceSelection = await selectInstallSource(
       parsed,
       environment,
+      { useDefaultUpgradeManifest: true },
     ).catch((error: unknown) => {
       process.stderr.write(
         `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
@@ -4770,7 +4819,7 @@ function parseCloudCommand(
       // not rolled back (product rule: SDK authority or not serving at all).
       const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
       const ready = previousInstanceId
-        ? await readyFn(dataDir, 45_000, {
+        ? await readyFn(dataDir, defaultRuntimeReadyTimeoutMs(), {
             previousInstanceId,
             requireNewInstance: true,
           })
@@ -5852,9 +5901,13 @@ async function runtimeMigrationBlock(
   );
 }
 
+function defaultRuntimeReadyTimeoutMs(): number {
+  return process.platform === "win32" ? 90_000 : 45_000;
+}
+
 async function waitForRuntimeReady(
   dataDir: string,
-  timeoutMs = 45_000,
+  timeoutMs = defaultRuntimeReadyTimeoutMs(),
   options?: { previousInstanceId?: string; requireNewInstance?: boolean },
 ): Promise<boolean> {
   const started = Date.now();

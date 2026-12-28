@@ -73,6 +73,7 @@ export type PreparedServiceInstall = {
   mode: "direct" | "bootstrap-existing" | "restart" | "replace";
   previous?: ManagedSnapshot;
   previouslyEnabled: boolean;
+  previouslyInstalled?: boolean;
   /**
    * Re-bootstrap the previous (possibly older) LaunchAgent when the new one
    * fails to bootstrap. `install` turns this off once the home has been handed
@@ -107,7 +108,18 @@ export async function prepareServiceInstall(
   }
   const previouslyEnabled = await dependencies.serviceEnabled(layout.dataDir);
   if (layout.platform !== "darwin") {
-    return { layout, options, plan, mode: "direct", previouslyEnabled };
+    const fileExisted = await lstat(plan.service_file.path).then(
+      () => true,
+      () => false,
+    );
+    return {
+      layout,
+      options,
+      plan,
+      mode: "direct",
+      previouslyEnabled,
+      previouslyInstalled: fileExisted || previouslyEnabled,
+    };
   }
 
   const [registration, target] = await Promise.all([

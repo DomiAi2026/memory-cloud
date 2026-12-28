@@ -83,11 +83,12 @@ describe("normalizeCloudBaseUrl", () => {
 describe("cloudEnv", () => {
   const target = { baseUrl: "https://memory.example.cn" };
 
-  it("names the hosted origin and the keychain backend, and nothing else", () => {
+  it("names the hosted origin, keychain backend, and env proxy flag, and nothing else", () => {
     expect(cloudEnv(target)).toEqual({
       MEMCLOUD_CLOUD_URL: "https://memory.example.cn",
       [CLOUD_BASE_URL_KEY]: "https://memory.example.cn",
       [CLOUD_CREDENTIAL_BACKEND_KEY]: "system",
+      NODE_USE_ENV_PROXY: "1",
     });
   });
 

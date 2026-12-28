@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security updates are provided for the latest minor release on the `0.x` line (currently `0.18.x`). Older `0.x` releases do not receive backported fixes; please upgrade to the latest published release tag before reporting a vulnerability.
+Security updates are provided for the latest minor release on the `0.x` line (currently server/web `0.19.x`; 5-platform connector release `v0.15.0`). Older `0.x` releases do not receive backported fixes; please upgrade to the latest published release tag before reporting a vulnerability.
 
 ## Reporting a Vulnerability
 
@@ -14,7 +14,7 @@ Submit private reports through either of these channels:
 
 Please include:
 - Affected component (`memcloud` CLI, pure-cloud MCP server, installer scripts, or host plugin)
-- Version or tag (e.g. `v0.15.0`)
+- Version or tag (e.g. server `v0.19.2`, connector `v0.15.0`)
 - Reproduction steps, impact, and any known mitigation
 
 ## Data & Privacy Boundaries

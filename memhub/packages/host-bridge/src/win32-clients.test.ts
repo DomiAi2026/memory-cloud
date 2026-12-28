@@ -49,7 +49,11 @@ import { hookCommand as claudeCodeHookCommand } from "./memmy-adapter/claude-cod
 import {
   applyWindowsPrivateAcl,
   assertPrivateNode,
+  assertSddlPrivateDacl,
+  buildWindowsPrivateIcaclsArgs,
   clearWindowsAclVerificationCache,
+  DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS,
+  extractForeignExplicitSidsFromSddl,
   isInsideRoot,
   normalizeCommandBasename,
   normalizeReadlinkTarget,
@@ -214,6 +218,21 @@ describe("win32 private-fs & path helpers", () => {
       ],
     });
 
+    // Windows D:\ drive-letter path header (e.g. GitHub Actions D:\a\_temp) must NOT be parsed as SDDL `D:`.
+    const dDriveAcl = parseSddlAcl(
+      [
+        "D:\\a\\_temp\\secret.json",
+        `D:P(A;;FA;;;S-1-5-21-100-200-300-1001)(A;;FA;;;SY)(A;;FR;;;PU)(A;;FR;;;LG)`,
+      ].join("\r\n"),
+    );
+    expect(dDriveAcl.daclProtected).toBe(true);
+    expect(dDriveAcl.aces.map((ace) => ace.sid)).toEqual([
+      "S-1-5-21-100-200-300-1001",
+      "S-1-5-18",
+      "S-1-5-32-547",
+      "LG",
+    ]);
+
     const binDirAcl = parseSddlAcl(
       "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-100-200-300-1001)(A;OICIID;0x1200a9;;;BU)(D;;FW;;;WD)",
     );
@@ -227,16 +246,106 @@ describe("win32 private-fs & path helpers", () => {
     expect(binDirAcl.aces[4]?.hasWriteRights).toBe(true);
   });
 
-  it("applies and verifies Windows ACLs via PowerShell + SDDL with memoization & owner checks", async () => {
+  it("extracts explicit foreign SIDs and builds unelevated-safe single-call icacls args", () => {
+    const userSid = "S-1-5-21-100-200-300-1001";
+    const sddl = `secret.json\r\nD:AI(D;;FR;;;BU)(A;;FA;;;WD)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1-2-3-9999)(A;;FA;;;${userSid})(A;OICIID;FA;;;AU)(A;OICIID;FA;;;SY)\r\n`;
+    expect(
+      extractForeignExplicitSidsFromSddl(sddl, [userSid, "S-1-5-18"]),
+    ).toEqual([
+      "S-1-5-32-545",
+      "S-1-1-0",
+      "S-1-5-32-544",
+      "S-1-5-21-1-2-3-9999",
+    ]);
+    // Falls back cleanly when SDDL is missing or malformed.
+    expect(
+      extractForeignExplicitSidsFromSddl("garbage", [userSid, "S-1-5-18"]),
+    ).toEqual([...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS]);
+    expect(
+      extractForeignExplicitSidsFromSddl("D:P(unclosed", [userSid, "S-1-5-18"]),
+    ).toEqual([...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS]);
+
+    const fileArgs = buildWindowsPrivateIcaclsArgs(
+      "C:\\data\\secret.json",
+      "file",
+      userSid,
+      ["S-1-1-0", "S-1-5-32-545"],
+    );
+    expect(fileArgs).toEqual([
+      "C:\\data\\secret.json",
+      "/inheritance:r",
+      "/remove:d",
+      `*${userSid}`,
+      "/remove:d",
+      "*S-1-5-18",
+      "/grant:r",
+      `*${userSid}:F`,
+      "/grant:r",
+      "*S-1-5-18:F",
+      "/remove",
+      "*S-1-1-0",
+      "/remove",
+      "*S-1-5-32-545",
+      "/L",
+    ]);
+    expect(fileArgs).not.toContain("/restore");
+
+    const dirArgs = buildWindowsPrivateIcaclsArgs(
+      "C:\\data\\priv-dir",
+      "dir",
+      userSid,
+      ["S-1-5-32-544"],
+    );
+    expect(dirArgs).toContain(`*${userSid}:(OI)(CI)F`);
+    expect(dirArgs).toContain("*S-1-5-18:(OI)(CI)F");
+    expect(dirArgs).not.toContain("/restore");
+
+    // Helper refuses to remove userSid or SYSTEM_SID even if passed as foreignSids.
+    const guardedArgs = buildWindowsPrivateIcaclsArgs(
+      "C:\\data\\secret.json",
+      "file",
+      userSid,
+      [userSid, "S-1-5-18", "S-1-1-0"],
+    );
+    expect(guardedArgs.slice(guardedArgs.indexOf("/remove"))).toEqual([
+      "/remove",
+      "*S-1-1-0",
+      "/L",
+    ]);
+
+    // assertSddlPrivateDacl accepts protected user+SY and rejects unprotected/foreign/alias/deny.
+    expect(() =>
+      assertSddlPrivateDacl(
+        `secret.json\r\nD:PAI(A;;FA;;;${userSid})(A;;FA;;;SY)\r\n`,
+        [userSid, "S-1-5-18"],
+      ),
+    ).not.toThrow();
+    for (const badSddl of [
+      `secret.json\r\nD:AI(A;;FA;;;${userSid})(A;;FA;;;SY)\r\n`,
+      `secret.json\r\nD:P(A;;FA;;;${userSid})(A;;FA;;;SY)(A;;FR;;;LU)\r\n`,
+      `secret.json\r\nD:P(A;;FA;;;${userSid})(A;;FA;;;SY)(A;;FR;;;ZZ)\r\n`,
+      `secret.json\r\nD:P(D;;FR;;;${userSid})(A;;FA;;;SY)\r\n`,
+      `secret.json\r\nD:P(A;;FA;;;SY)\r\n`,
+      `secret.json\r\nD:P(A;ID;FA;;;${userSid})(A;;FA;;;SY)\r\n`,
+    ]) {
+      expect(() =>
+        assertSddlPrivateDacl(badSddl, [userSid, "S-1-5-18"]),
+      ).toThrow("fs_security_windows_acl_apply_failed");
+    }
+  });
+
+  it("applies Windows ACLs via unelevated icacls /save + /inheritance:r and verifies via SDDL with memoization & owner checks", async () => {
     clearWindowsAclVerificationCache();
     const tmp = await mkdtemp(path.join(os.tmpdir(), "om-win-acl-"));
     try {
       const target = path.join(tmp, "张三-secret.json");
       await writeFile(target, "{}", "utf8");
       const userSid = "S-1-5-21-100-200-300-1001";
-      let currentSddl = `secret.json\r\nD:P(A;;FA;;;${userSid})(A;;FA;;;SY)\r\n`;
+      let currentSddl = `张三-secret.json\r\nD:AI(A;;FA;;;WD)(D;;FR;;;BU)(A;;FA;;;BA)(A;;FA;;;${userSid})(A;;FA;;;SY)\r\n`;
       let currentOwner = userSid;
       let isElevated = false;
+      let setOwnerCode = 0;
+      let capturedApplyArgs: readonly string[] = [];
       const calls: Array<{
         cmd: string;
         args: readonly string[];
@@ -260,7 +369,20 @@ describe("win32 private-fs & path helpers", () => {
             stderr: "",
           };
         }
+        if (cmd === "icacls" && args[1] === "/inheritance:r") {
+          capturedApplyArgs = args;
+          const isDir = args.some((a) => a.includes("(OI)(CI)F"));
+          const inherit = isDir ? "OICI" : "";
+          currentSddl = `${path.win32.basename(args[0])}\r\nD:P(A;${inherit};FA;;;${userSid})(A;${inherit};FA;;;SY)\r\n`;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "icacls" && args[1] === "/setowner") {
+          expect(args[2]).toBe(`*${userSid}`);
+          expect(args[3]).toBe("/L");
+          return { code: setOwnerCode, stdout: "", stderr: "" };
+        }
         if (cmd === "icacls" && args[1] === "/save") {
+          expect(args[3]).toBe("/L");
           await writeFile(
             args[2],
             Buffer.from(`\uFEFF${currentSddl}`, "utf16le"),
@@ -272,12 +394,6 @@ describe("win32 private-fs & path helpers", () => {
           const decoded = Buffer.from(args[encodedIdx + 1], "base64").toString(
             "utf16le",
           );
-          if (decoded.includes("SetAccessRuleProtection($true, $false)")) {
-            expect(env?.MEMCLOUD_ACL_TARGET).toBe(target);
-            expect(env?.MEMCLOUD_ACL_KIND).toBe("file");
-            expect(env?.MEMCLOUD_ACL_USER_SID).toBe(userSid);
-            return { code: 0, stdout: "", stderr: "" };
-          }
           if (decoded.includes("GetOwner(")) {
             return { code: 0, stdout: `${currentOwner}\n`, stderr: "" };
           }
@@ -285,9 +401,69 @@ describe("win32 private-fs & path helpers", () => {
         return { code: 1, stdout: "", stderr: "unexpected" };
       };
 
+      // applyWindowsPrivateAcl works without SeRestorePrivilege (no /restore,
+      // no powershell.exe) and tolerates best-effort /setowner failure.
+      setOwnerCode = 5;
       await applyWindowsPrivateAcl(target, "file", {
         runWindowsCommand: runner,
       });
+      expect(calls.some((c) => c.cmd === "powershell.exe")).toBe(false);
+      expect(
+        calls.some((c) => c.cmd === "icacls" && c.args[1] === "/restore"),
+      ).toBe(false);
+      expect(capturedApplyArgs).toEqual([
+        path.win32.resolve(target),
+        "/inheritance:r",
+        "/remove:d",
+        `*${userSid}`,
+        "/remove:d",
+        "*S-1-5-18",
+        "/grant:r",
+        `*${userSid}:F`,
+        "/grant:r",
+        "*S-1-5-18:F",
+        "/remove",
+        "*S-1-1-0",
+        "/remove",
+        "*S-1-5-32-545",
+        "/remove",
+        "*S-1-5-32-544",
+        "/L",
+      ]);
+      await verifyWindowsPrivateAcl(target, "file", {
+        runWindowsCommand: runner,
+      });
+      // Directory apply emits (OI)(CI)F inheritance flags and invalidates custom runner cache.
+      const subDir = path.join(tmp, "priv-dir");
+      await mkdir(subDir);
+      currentSddl = `priv-dir\r\nD:AI(A;OICIID;FA;;;BA)\r\n`;
+      await applyWindowsPrivateAcl(subDir, "dir", {
+        runWindowsCommand: runner,
+      });
+      expect(capturedApplyArgs).toEqual([
+        path.win32.resolve(subDir),
+        "/inheritance:r",
+        "/remove:d",
+        `*${userSid}`,
+        "/remove:d",
+        "*S-1-5-18",
+        "/grant:r",
+        `*${userSid}:(OI)(CI)F`,
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "/L",
+      ]);
+      // Symlinks are rejected before invoking icacls.
+      const symPath = path.join(tmp, "sym-link");
+      await symlink(target, symPath);
+      const callsBeforeSym = calls.length;
+      await expect(
+        applyWindowsPrivateAcl(symPath, "file", { runWindowsCommand: runner }),
+      ).rejects.toThrow("fs_security_reparse_point");
+      expect(calls.length).toBe(callsBeforeSym);
+      // Re-verify file cache hit on identical stat.
+      currentSddl = `secret.json\r\nD:P(A;;FA;;;${userSid})(A;;FA;;;SY)\r\n`;
+      clearWindowsAclVerificationCache();
       await verifyWindowsPrivateAcl(target, "file", {
         runWindowsCommand: runner,
       });

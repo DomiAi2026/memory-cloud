@@ -526,6 +526,8 @@ describe("路径约定", () => {
       args: readonly string[];
       env?: NodeJS.ProcessEnv;
     }> = [];
+    const userSid = "S-1-5-21-1-2-3-1001";
+    const sddlByPath = new Map<string, string>();
     const runner = (
       command: string,
       args: readonly string[],
@@ -535,9 +537,25 @@ describe("路径约定", () => {
       if (command === "whoami") {
         return {
           status: 0,
-          stdout: '"DESKTOP\\Alice","S-1-5-21-1-2-3-1001"\r\n',
+          stdout: `"DESKTOP\\Alice","${userSid}"\r\n`,
           stderr: "",
         };
+      }
+      if (command === "icacls" && args[1] === "/inheritance:r") {
+        const isDir = args.some((a) => a.includes("(OI)(CI)F"));
+        const inherit = isDir ? "OICI" : "";
+        sddlByPath.set(
+          args[0],
+          `${path.win32.basename(args[0])}\r\nD:PAI(A;${inherit};FA;;;${userSid})(A;${inherit};FA;;;SY)\r\n`,
+        );
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (command === "icacls" && args[1] === "/save") {
+        const sddl =
+          sddlByPath.get(args[0]) ??
+          `${path.win32.basename(args[0])}\r\nD:AI(A;;FA;;;WD)(A;;FA;;;${userSid})\r\n`;
+        writeFileSync(args[2], Buffer.from(`\uFEFF${sddl}`, "utf16le"));
+        return { status: 0, stdout: "", stderr: "" };
       }
       return { status: 0, stdout: "", stderr: "" };
     };
@@ -548,11 +566,32 @@ describe("路径约定", () => {
     store.write("hmd_win_secret");
     expect(store.read()).toBe("hmd_win_secret");
     const psCalls = calls.filter((c) => c.command === "powershell.exe");
-    expect(psCalls.length).toBeGreaterThanOrEqual(2);
-    expect(psCalls[0]?.env?.MEMCLOUD_ACL_KIND).toBe("dir");
-    expect(psCalls[0]?.env?.MEMCLOUD_ACL_USER_SID).toBe("S-1-5-21-1-2-3-1001");
-    expect(psCalls.at(-1)?.env?.MEMCLOUD_ACL_KIND).toBe("file");
-    expect(psCalls.at(-1)?.env?.MEMCLOUD_ACL_TARGET).toBe(file);
+    expect(psCalls).toHaveLength(0);
+    const restoreCalls = calls.filter(
+      (c) => c.command === "icacls" && c.args[1] === "/restore",
+    );
+    expect(restoreCalls).toHaveLength(0);
+    const applyCalls = calls.filter(
+      (c) => c.command === "icacls" && c.args[1] === "/inheritance:r",
+    );
+    expect(applyCalls.length).toBeGreaterThanOrEqual(2);
+    expect(applyCalls[0]?.args[0]).toBe(
+      path.win32.resolve(path.dirname(file)),
+    );
+    expect(applyCalls[0]?.args).toContain("/remove:d");
+    expect(applyCalls[0]?.args).toContain("/grant:r");
+    expect(applyCalls[0]?.args).toContain("*S-1-5-21-1-2-3-1001:(OI)(CI)F");
+    expect(applyCalls[0]?.args).toContain("*S-1-5-18:(OI)(CI)F");
+    expect(applyCalls[0]?.args.at(-1)).toBe("/L");
+    expect(applyCalls.at(-1)?.args[0]).toBe(path.win32.resolve(file));
+    expect(applyCalls.at(-1)?.args).toContain("*S-1-5-21-1-2-3-1001:F");
+    expect(applyCalls.at(-1)?.args.at(-1)).toBe("/L");
+    const ownerCalls = calls.filter(
+      (c) => c.command === "icacls" && c.args[1] === "/setowner",
+    );
+    expect(ownerCalls.length).toBeGreaterThanOrEqual(2);
+    expect(ownerCalls[0]?.args[2]).toBe("*S-1-5-21-1-2-3-1001");
+    expect(ownerCalls[0]?.args[3]).toBe("/L");
 
     const failingStore = new FileStore(file, "https://cloud.example", {
       platform: "win32",
@@ -564,6 +603,53 @@ describe("路径约定", () => {
     });
     expect(() => failingStore.write("hmd_win_secret_2")).toThrow(
       "fs_security_windows_identity_unavailable",
+    );
+
+    const applyFailStore = new FileStore(file, "https://cloud.example", {
+      platform: "win32",
+      runWindowsCommandSync: (command, args) => {
+        if (command === "whoami") {
+          return {
+            status: 0,
+            stdout: '"DESKTOP\\Alice","S-1-5-21-1-2-3-1001"\r\n',
+            stderr: "",
+          };
+        }
+        if (command === "icacls" && args[1] === "/inheritance:r") {
+          return { status: 5, stdout: "", stderr: "access denied" };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(() => applyFailStore.write("hmd_win_secret_3")).toThrow(
+      "fs_security_windows_acl_apply_failed",
+    );
+
+    const foreignSurviveStore = new FileStore(file, "https://cloud.example", {
+      platform: "win32",
+      runWindowsCommandSync: (command, args) => {
+        if (command === "whoami") {
+          return {
+            status: 0,
+            stdout: `"DESKTOP\\Alice","${userSid}"\r\n`,
+            stderr: "",
+          };
+        }
+        if (command === "icacls" && args[1] === "/save") {
+          writeFileSync(
+            args[2],
+            Buffer.from(
+              `\uFEFF${path.win32.basename(args[0])}\r\nD:P(A;;FA;;;${userSid})(A;;FA;;;SY)(A;;FR;;;S-1-5-21-9-9-9-9999)\r\n`,
+              "utf16le",
+            ),
+          );
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(() => foreignSurviveStore.write("hmd_win_secret_4")).toThrow(
+      "fs_security_windows_acl_apply_failed",
     );
   });
 });

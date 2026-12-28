@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { renameWithRetry } from "./private-fs.js";
+import {
+  applyWindowsPrivateAcl,
+  renameWithRetry,
+  sameNormalizedPath,
+} from "./private-fs.js";
 
 export interface BrokerDiscovery {
   schema_version: 1;
@@ -18,18 +23,34 @@ export async function writeDiscovery(
   targetPath: string,
   discovery: BrokerDiscovery,
 ): Promise<void> {
-  await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
-  const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(discovery, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-    flag: "wx",
-  });
-  if (process.platform !== "win32") {
-    await chmod(temporaryPath, 0o600);
+  const parentDir = path.dirname(targetPath);
+  await mkdir(parentDir, { recursive: true, mode: 0o700 });
+  if (
+    process.platform === "win32" &&
+    !sameNormalizedPath(parentDir, os.tmpdir(), "win32")
+  ) {
+    await applyWindowsPrivateAcl(parentDir, "dir");
   }
-  await renameWithRetry(temporaryPath, targetPath);
-  if (process.platform !== "win32") {
+  const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, `${JSON.stringify(discovery, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    if (process.platform === "win32") {
+      await applyWindowsPrivateAcl(temporaryPath, "file");
+    } else {
+      await chmod(temporaryPath, 0o600);
+    }
+    await renameWithRetry(temporaryPath, targetPath);
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  if (process.platform === "win32") {
+    await applyWindowsPrivateAcl(targetPath, "file");
+  } else {
     await chmod(targetPath, 0o600);
   }
 }

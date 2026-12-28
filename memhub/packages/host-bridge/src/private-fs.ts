@@ -141,10 +141,37 @@ const SDDL_SID_ALIASES: Readonly<Record<string, string>> = {
   AU: "S-1-5-11",
   BU: "S-1-5-32-545",
   BG: "S-1-5-32-546",
-  LG: "S-1-5-32-547",
+  PU: "S-1-5-32-547",
+  AO: "S-1-5-32-548",
+  SO: "S-1-5-32-549",
+  PO: "S-1-5-32-550",
+  BO: "S-1-5-32-551",
+  RE: "S-1-5-32-552",
+  RU: "S-1-5-32-554",
+  RD: "S-1-5-32-555",
+  NO: "S-1-5-32-556",
+  MU: "S-1-5-32-558",
+  LU: "S-1-5-32-559",
+  IS: "S-1-5-32-568",
+  CY: "S-1-5-32-569",
+  ER: "S-1-5-32-573",
+  CD: "S-1-5-32-574",
+  RA: "S-1-5-32-575",
+  ES: "S-1-5-32-576",
+  MS: "S-1-5-32-577",
+  HA: "S-1-5-32-578",
+  AA: "S-1-5-32-579",
+  RM: "S-1-5-32-580",
+  ED: "S-1-5-9",
   IU: "S-1-5-4",
+  NU: "S-1-5-2",
+  SU: "S-1-5-6",
+  AN: "S-1-5-7",
+  PS: "S-1-5-10",
+  RC: "S-1-5-12",
   LS: "S-1-5-19",
   NS: "S-1-5-20",
+  WR: "S-1-5-33",
   CO: "S-1-3-0",
   CG: "S-1-3-1",
   OW: "S-1-3-4",
@@ -801,6 +828,8 @@ function parseSddlSections(sddlText: string): {
   for (const rawLine of sddlText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+    // Skip Windows drive-letter path headers (e.g. `D:\a\_temp\...` from `icacls /save`).
+    if (/^[A-Za-z]:[\\/]/.test(line)) continue;
     let ownerSection: string | null = null;
     let daclSection: string | null = null;
     let cursor = 0;
@@ -844,6 +873,12 @@ function parseSddlSections(sddlText: string): {
       }
       const value = line.slice(start, cursor).trim();
       if (key === "D") daclSection = value;
+    }
+    if (
+      daclSection !== null &&
+      !/^(?:NO_ACCESS_CONTROL|[PAIAR]*(?:\(|$))/i.test(daclSection)
+    ) {
+      daclSection = null;
     }
     if (ownerSection !== null || daclSection !== null) {
       return { ownerSection, daclSection };
@@ -940,7 +975,7 @@ export function parseSddlAcl(sddlText: string): ParsedSddlAcl {
   };
 }
 
-function decodeWindowsBuffer(bytes: Buffer): string {
+export function decodeWindowsBuffer(bytes: Buffer): string {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     return bytes.subarray(2).toString("utf16le");
   }
@@ -972,9 +1007,10 @@ function encodePowerShellCommand(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
-function invalidateAclCacheForPath(targetPath: string): void {
-  const normalized = normalizePathForCompare(targetPath, "win32");
-  const cache = aclCacheByRunner.get(runWindowsCommand);
+function invalidateCacheMapForPath(
+  cache: Map<string, Promise<void>> | undefined,
+  normalized: string,
+): void {
   if (!cache) return;
   const prefix = `${normalized}|`;
   for (const key of cache.keys()) {
@@ -984,9 +1020,142 @@ function invalidateAclCacheForPath(targetPath: string): void {
   }
 }
 
+export function invalidateWindowsAclCacheForPath(
+  targetPath: string,
+  runner: WindowsCommandRunner = runWindowsCommand,
+): void {
+  const normalized = normalizePathForCompare(targetPath, "win32");
+  invalidateCacheMapForPath(aclCacheByRunner.get(runner), normalized);
+  if (runner !== runWindowsCommand) {
+    invalidateCacheMapForPath(aclCacheByRunner.get(runWindowsCommand), normalized);
+  }
+}
+
+export const DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS = Object.freeze([
+  "S-1-5-32-544",
+  "S-1-1-0",
+  "S-1-5-32-545",
+  "S-1-5-11",
+] as const);
+
+const NUMERIC_WINDOWS_SID_PATTERN = /^S-\d+(?:-\d+)+$/i;
+
 /**
- * Atomically apply a protected private DACL (`{userSid, S-1-5-18}` FullControl)
- * and best-effort owner (`userSid`) via `.NET System.Security.AccessControl`.
+ * Extract explicit (non-inherited) foreign numeric SIDs from `icacls /save` SDDL.
+ * Falls back to `DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS` when the SDDL cannot be parsed.
+ */
+export function extractForeignExplicitSidsFromSddl(
+  sddlText: string,
+  allowedSids: readonly string[],
+): string[] {
+  let parsed: ParsedSddlAcl;
+  try {
+    parsed = parseSddlAcl(sddlText);
+  } catch {
+    return [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  }
+  if (!parsed.daclPresent) {
+    return [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  }
+  const allowed = new Set(allowedSids.map((sid) => sid.trim().toUpperCase()));
+  const foreign = new Set<string>();
+  for (const ace of parsed.aces) {
+    if (ace.inherited) continue;
+    const sid = ace.sid.trim().toUpperCase();
+    if (!NUMERIC_WINDOWS_SID_PATTERN.test(sid)) continue;
+    if (allowed.has(sid)) continue;
+    foreign.add(sid);
+  }
+  return [...foreign];
+}
+
+/**
+ * Build single-call `icacls` args that strip inheritance, clear any Deny ACEs on
+ * user/SYSTEM, grant FullControl only to user/SYSTEM, and remove explicit foreign SIDs.
+ * Unlike `icacls /restore`, this works without `SeRestorePrivilege` (LeastPrivilege).
+ */
+export function buildWindowsPrivateIcaclsArgs(
+  resolvedTarget: string,
+  kind: "file" | "dir",
+  userSid: string,
+  foreignSids: readonly string[],
+): string[] {
+  const perm = kind === "dir" ? "(OI)(CI)F" : "F";
+  const normalizedUserSid = userSid.trim().toUpperCase();
+  const args = [
+    resolvedTarget,
+    "/inheritance:r",
+    "/remove:d",
+    `*${normalizedUserSid}`,
+    "/remove:d",
+    `*${SYSTEM_SID}`,
+    "/grant:r",
+    `*${normalizedUserSid}:${perm}`,
+    "/grant:r",
+    `*${SYSTEM_SID}:${perm}`,
+  ];
+  for (const sid of foreignSids) {
+    const normalized = sid.trim().toUpperCase();
+    if (
+      normalized === normalizedUserSid ||
+      normalized === SYSTEM_SID ||
+      !NUMERIC_WINDOWS_SID_PATTERN.test(normalized)
+    ) {
+      continue;
+    }
+    args.push("/remove", `*${normalized}`);
+  }
+  args.push("/L");
+  return args;
+}
+
+/**
+ * Verify that SDDL text represents a protected allow-only DACL restricted to
+ * `allowedSids` (requiring at least one ACE for `allowedSids[0]`, the current user).
+ * Rejects unprotected DACLs, inherited ACEs, Deny ACEs, unmapped aliases, and foreign SIDs.
+ */
+export function assertSddlPrivateDacl(
+  sddlText: string,
+  allowedSids: readonly string[],
+): void {
+  let parsed: ParsedSddlAcl;
+  try {
+    parsed = parseSddlAcl(sddlText);
+  } catch (error) {
+    throw new Error("fs_security_windows_acl_apply_failed", { cause: error });
+  }
+  if (
+    !parsed.daclPresent ||
+    parsed.noAccessControl ||
+    !parsed.daclProtected ||
+    parsed.aces.length === 0
+  ) {
+    throw new Error("fs_security_windows_acl_apply_failed");
+  }
+  const normalizedAllowed = allowedSids.map((sid) => sid.trim().toUpperCase());
+  const allowedSet = new Set(normalizedAllowed);
+  const userSid = normalizedAllowed[0];
+  let sawUser = false;
+  for (const ace of parsed.aces) {
+    if (ace.type !== "A" || ace.deny || ace.inherited) {
+      throw new Error("fs_security_windows_acl_apply_failed");
+    }
+    const sid = ace.sid.trim().toUpperCase();
+    if (!allowedSet.has(sid)) {
+      throw new Error("fs_security_windows_acl_apply_failed");
+    }
+    if (sid === userSid) sawUser = true;
+  }
+  if (!sawUser) {
+    throw new Error("fs_security_windows_acl_apply_failed");
+  }
+}
+
+/**
+ * Apply a protected private DACL (`{userSid, S-1-5-18}` FullControl) without
+ * requiring `SeRestorePrivilege`: probe explicit foreign SIDs via `icacls /save /L`,
+ * harden atomically in a single `icacls /inheritance:r /remove:d /grant:r /remove /L`
+ * invocation, then run best-effort `/setowner` to `userSid`.
  */
 export async function applyWindowsPrivateAcl(
   targetPath: string,
@@ -996,66 +1165,74 @@ export async function applyWindowsPrivateAcl(
     "runWindowsCommand" | "windowsIdentity"
   > = {},
 ): Promise<void> {
+  const targetInfo = await lstat(targetPath);
+  if (targetInfo.isSymbolicLink()) {
+    throw new Error("fs_security_reparse_point");
+  }
   const runner = options.runWindowsCommand ?? runWindowsCommand;
   const identity =
     options.windowsIdentity ??
     (await resolveWindowsIdentity(runner, { includeElevation: false }));
   const normalizedKind = kind === "directory" ? "dir" : kind;
-  const script = [
-    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
-    "$ErrorActionPreference = 'Stop'",
-    "$target = $env:MEMCLOUD_ACL_TARGET",
-    "$kind = $env:MEMCLOUD_ACL_KIND",
-    "$userSid = [System.Security.Principal.SecurityIdentifier]::new($env:MEMCLOUD_ACL_USER_SID)",
-    `$systemSid = [System.Security.Principal.SecurityIdentifier]::new('${SYSTEM_SID}')`,
-    "if ($kind -eq 'dir') {",
-    "  $info = [System.IO.DirectoryInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit",
-    "  $prop = [System.Security.AccessControl.PropagationFlags]::None",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "} else {",
-    "  $info = [System.IO.FileInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "}",
-    "$acl.SetAccessRuleProtection($true, $false)",
-    "foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {",
-    "  [void]$acl.RemoveAccessRuleSpecific($rule)",
-    "}",
-    "$acl.AddAccessRule($userRule)",
-    "$acl.AddAccessRule($systemRule)",
-    "$info.SetAccessControl($acl)",
-    "try {",
-    "  $ownerAcl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)",
-    "  if ($ownerAcl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $userSid) {",
-    "    $ownerAcl.SetOwner($userSid)",
-    "    $info.SetAccessControl($ownerAcl)",
-    "  }",
-    "} catch {}",
-  ].join("\n");
-  const result = await runner(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      encodePowerShellCommand(script),
-    ],
-    {
-      MEMCLOUD_ACL_TARGET: targetPath,
-      MEMCLOUD_ACL_KIND: normalizedKind,
-      MEMCLOUD_ACL_USER_SID: identity.sid,
-    },
-  );
-  if (result.code !== 0) {
+  const userSid = identity.sid.toUpperCase();
+  const resolvedTarget = path.win32.resolve(targetPath);
+  if (/[\0\r\n]/.test(resolvedTarget)) {
     throw new Error("fs_security_windows_acl_apply_failed");
   }
-  invalidateAclCacheForPath(targetPath);
+
+  let foreignSids: string[] = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  const tmpAclFile = path.join(
+    os.tmpdir(),
+    `om-acl-probe-${process.pid}-${randomUUID()}.acl`,
+  );
+  try {
+    const saveResult = await runner("icacls", [
+      resolvedTarget,
+      "/save",
+      tmpAclFile,
+      "/L",
+    ]);
+    if (saveResult.code === 0) {
+      const savedBytes = await readFile(tmpAclFile).catch(() => null);
+      if (savedBytes !== null) {
+        foreignSids = extractForeignExplicitSidsFromSddl(
+          decodeWindowsBuffer(savedBytes),
+          [userSid, SYSTEM_SID],
+        );
+      }
+    }
+  } catch {
+    foreignSids = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  } finally {
+    await rm(tmpAclFile, { force: true }).catch(() => undefined);
+  }
+
+  const applyArgs = buildWindowsPrivateIcaclsArgs(
+    resolvedTarget,
+    normalizedKind,
+    userSid,
+    foreignSids,
+  );
+  let applyResult: WindowsCommandResult;
+  try {
+    applyResult = await runner("icacls", applyArgs);
+  } catch (error) {
+    throw new Error("fs_security_windows_acl_apply_failed", { cause: error });
+  }
+  if (applyResult.code !== 0) {
+    throw new Error("fs_security_windows_acl_apply_failed");
+  }
+
+  // Best-effort owner alignment: elevated tokens without SeRestorePrivilege
+  // reject changing owner from BUILTIN\Administrators to userSid.
+  await runner("icacls", [
+    resolvedTarget,
+    "/setowner",
+    `*${userSid}`,
+    "/L",
+  ]).catch(() => undefined);
+
+  invalidateWindowsAclCacheForPath(targetPath, runner);
 }
 
 /**
@@ -1131,6 +1308,7 @@ export async function verifyWindowsPrivateAcl(
         inspectTarget,
         "/save",
         tmpSddlFile,
+        "/L",
       ]);
       if (result.code !== 0) {
         throw new Error("fs_security_windows_acl_inspect_failed");

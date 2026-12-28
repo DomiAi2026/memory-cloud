@@ -448,6 +448,7 @@ export async function installUserServiceInternal(
   let temporaryPresent = false;
   let markerEnabled = false;
   let launcherCreated = false;
+  let windowsTaskCreated = false;
   try {
     await assertSafeParent(parent, directory);
     if (windowsLauncher) {
@@ -521,6 +522,14 @@ export async function installUserServiceInternal(
         await verifyFile(target, content, owned, 1, layout.platform);
       }
       await runCheckedCommand(run, command);
+      if (
+        layout.platform === "win32" &&
+        registration === "absent" &&
+        command[0] === "schtasks" &&
+        command[1] === "/Create"
+      ) {
+        windowsTaskCreated = true;
+      }
       await assertSafeParent(parent, directory);
       if (handle) {
         await verifyPublishedFile(
@@ -543,38 +552,49 @@ export async function installUserServiceInternal(
       error.message === "runtime_service_durability_unknown"
     )
       throw error;
-    if (owned && prepared) {
-      await assertSafeParent(parent, directory);
-      if (published) {
-        if (temporaryPresent) {
-          await verifyFile(target, content, owned, 2, layout.platform);
-        } else if (handle) {
-          await verifyPublishedFile(
-            target,
-            content,
-            handle,
-            owned,
-            layout.platform,
-          );
-        } else {
-          await verifyFile(target, content, owned, 1, layout.platform);
+    try {
+      if (owned && prepared) {
+        await assertSafeParent(parent, directory);
+        if (published) {
+          if (temporaryPresent) {
+            await verifyFile(target, content, owned, 2, layout.platform);
+          } else if (handle) {
+            await verifyPublishedFile(
+              target,
+              content,
+              handle,
+              owned,
+              layout.platform,
+            );
+          } else {
+            await verifyFile(target, content, owned, 1, layout.platform);
+          }
+          if (temporaryPresent) {
+            await verifyFile(temporary, content, owned, 2, layout.platform);
+          }
+          await unlink(target);
         }
         if (temporaryPresent) {
-          await verifyFile(temporary, content, owned, 2, layout.platform);
+          await verifyFile(temporary, content, owned, 1, layout.platform);
+          await unlink(temporary);
         }
-        await unlink(target);
+        await syncDirectory(parent, directory);
       }
-      if (temporaryPresent) {
-        await verifyFile(temporary, content, owned, 1, layout.platform);
-        await unlink(temporary);
+    } finally {
+      if (windowsTaskCreated) {
+        for (const stopCommand of plan.commands.stop) {
+          await runAllowedToFail(run, stopCommand);
+        }
+        for (const uninstallCommand of plan.commands.uninstall) {
+          await runAllowedToFail(run, uninstallCommand);
+        }
       }
-      await syncDirectory(parent, directory);
-    }
-    if (launcherCreated && windowsLauncher) {
-      await unlink(windowsLauncher.path).catch(() => undefined);
-    }
-    if (markerEnabled && markerExisted === null) {
-      await disableRuntimeService(layout.dataDir).catch(() => undefined);
+      if (launcherCreated && windowsLauncher) {
+        await unlink(windowsLauncher.path).catch(() => undefined);
+      }
+      if (markerEnabled && markerExisted === null) {
+        await disableRuntimeService(layout.dataDir).catch(() => undefined);
+      }
     }
     throw error;
   } finally {
@@ -599,11 +619,43 @@ export async function uninstallUserService(
     layout.platform === "win32" ? windowsServiceLauncher(layout) : null;
   const info = await statIfPresent(target);
   if (info === null) {
+    let removedOrphanTask = false;
+    if (layout.platform === "win32") {
+      const registration = await inspectRegistration(
+        plan,
+        options.inspectRegistration ??
+          ((current) =>
+            inspectWindowsTaskRegistration(
+              current,
+              options.inspectWindowsState,
+            )),
+      );
+      if (registration === "managed") {
+        const run = options.runCommand ?? runServiceCommand;
+        await stopWindowsTaskRuntime(
+          layout,
+          plan,
+          run,
+          options.stopRuntime,
+          options.inspectWindowsTaskRunning,
+        );
+        for (const command of plan.commands.uninstall) {
+          await uninstallBootout(
+            run,
+            command,
+            plan,
+            options.inspectLinuxState,
+            options.inspectWindowsState,
+          );
+        }
+        removedOrphanTask = true;
+      }
+    }
     if (windowsLauncher) {
       await unlink(windowsLauncher.path).catch(() => undefined);
     }
     await disableRuntimeService(layout.dataDir);
-    return "not-installed";
+    return removedOrphanTask ? "removed" : "not-installed";
   }
   const parent = path.dirname(target);
   const directory = await assertSafeParent(parent);

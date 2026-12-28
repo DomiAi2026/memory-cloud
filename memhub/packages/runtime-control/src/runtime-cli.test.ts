@@ -13,9 +13,11 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Duplex } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import type { HostPermissions } from "./host-permissions.js";
 import {
+  attachProcessStreamLogMirror,
   cleanupRemovedAppOwnership,
   DEFAULT_CORE_PORT,
   guardedPermissions,
@@ -1030,5 +1032,79 @@ describe("Runtime CLI service plan", () => {
     expect(parsed.status).toBe("ready");
     expect(parsed.blocked_reason).toBeNull();
     expect(parsed.service_id).toMatch(/^\\MemoryCloud\\Runtime-[0-9a-f]{16}$/);
+  });
+
+  it("mirrors stdout/stderr writes without entering flowing mode on detached stdio", async () => {
+    const makeDetachedStream = () => {
+      const chunks: string[] = [];
+      const stream = new Duplex({
+        read() {
+          const error = new Error("read ENOTCONN") as NodeJS.ErrnoException;
+          error.code = "ENOTCONN";
+          throw error;
+        },
+        write(chunk, _encoding, callback) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+          callback();
+        },
+      });
+      return { stream, chunks };
+    };
+    const stdout = makeDetachedStream();
+    const stderr = makeDetachedStream();
+    const capturedStdout: string[] = [];
+    const capturedStderr: string[] = [];
+    const ownLogs = {
+      writeStdout: async (chunk: string) => {
+        capturedStdout.push(chunk);
+      },
+      writeStderr: async (chunk: string) => {
+        capturedStderr.push(chunk);
+      },
+      flush: async () => undefined,
+    };
+
+    const detach = attachProcessStreamLogMirror(ownLogs, {
+      stdout: stdout.stream as unknown as typeof process.stdout,
+      stderr: stderr.stream as unknown as typeof process.stderr,
+    });
+    expect(stdout.stream.listenerCount("data")).toBe(0);
+    expect(stderr.stream.listenerCount("data")).toBe(0);
+
+    stdout.stream.write("hello ");
+    stdout.stream.write(Buffer.from("world\n"));
+    stderr.stream.write("warn\n");
+    const detachedError = new Error("write EPIPE") as NodeJS.ErrnoException;
+    detachedError.code = "EPIPE";
+    expect(() => stdout.stream.emit("error", detachedError)).not.toThrow();
+    const enotconnError = new Error("read ENOTCONN") as NodeJS.ErrnoException;
+    enotconnError.code = "ENOTCONN";
+    expect(() => stderr.stream.emit("error", enotconnError)).not.toThrow();
+
+    expect(stdout.chunks).toEqual(["hello ", "world\n"]);
+    expect(stderr.chunks).toEqual(["warn\n"]);
+    expect(capturedStdout).toEqual(["hello ", "world\n"]);
+    expect(capturedStderr).toEqual(["warn\n"]);
+
+    detach();
+    expect(Object.prototype.hasOwnProperty.call(stdout.stream, "write")).toBe(
+      false,
+    );
+    stdout.stream.write("after-detach\n");
+    expect(capturedStdout).toEqual(["hello ", "world\n"]);
+    expect(stdout.chunks).toEqual(["hello ", "world\n", "after-detach\n"]);
+
+    // Non-detached stream errors must still propagate.
+    const fatalError = new Error("boom") as NodeJS.ErrnoException;
+    fatalError.code = "EIO";
+    const detachAgain = attachProcessStreamLogMirror(ownLogs, {
+      stdout: stdout.stream as unknown as typeof process.stdout,
+      stderr: stderr.stream as unknown as typeof process.stderr,
+    });
+    try {
+      expect(() => stdout.stream.emit("error", fatalError)).toThrow("boom");
+    } finally {
+      detachAgain();
+    }
   });
 });

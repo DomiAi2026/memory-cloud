@@ -32,7 +32,17 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import {
+  assertSddlPrivateDacl,
+  buildWindowsPrivateIcaclsArgs,
+  DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS,
+  decodeWindowsBuffer,
+  extractForeignExplicitSidsFromSddl,
+  invalidateWindowsAclCacheForPath,
+  SYSTEM_SID,
+} from "@one-memory/runtime-control";
 import {
   type CommandRunner,
   type CredentialStore,
@@ -85,8 +95,6 @@ function isTestIsolated(environment: NodeJS.ProcessEnv): boolean {
   );
 }
 
-const WINDOWS_SYSTEM_SID = "S-1-5-18";
-
 export interface WindowsSyncCommandResult {
   status: number | null;
   stdout: string;
@@ -125,7 +133,13 @@ function defaultWindowsSyncRunner(
   };
 }
 
+let cachedCredentialWindowsUserSid: string | null = null;
+
 function resolveWindowsUserSidSync(runner: WindowsSyncCommandRunner): string {
+  const usingDefault = runner === defaultWindowsSyncRunner;
+  if (usingDefault && cachedCredentialWindowsUserSid !== null) {
+    return cachedCredentialWindowsUserSid;
+  }
   const result = runner("whoami", ["/user", "/fo", "csv", "/nh"]);
   if (result.error || result.status !== 0) {
     throw new Error("fs_security_windows_identity_unavailable");
@@ -138,7 +152,9 @@ function resolveWindowsUserSidSync(runner: WindowsSyncCommandRunner): string {
   if (!match) {
     throw new Error("fs_security_windows_identity_unavailable");
   }
-  return match[2].toUpperCase();
+  const sid = match[2].toUpperCase();
+  if (usingDefault) cachedCredentialWindowsUserSid = sid;
+  return sid;
 }
 
 function applyWindowsPrivateAclSync(
@@ -146,73 +162,85 @@ function applyWindowsPrivateAclSync(
   kind: "dir" | "file",
   runner: WindowsSyncCommandRunner,
 ): void {
+  const info = lstatSync(targetPath);
+  if (info.isSymbolicLink()) {
+    throw new Error("fs_security_reparse_point");
+  }
   const userSid = resolveWindowsUserSidSync(runner);
-  const script = [
-    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
-    "$ErrorActionPreference = 'Stop'",
-    "$target = $env:MEMCLOUD_ACL_TARGET",
-    "$kind = $env:MEMCLOUD_ACL_KIND",
-    "$userSid = [System.Security.Principal.SecurityIdentifier]::new($env:MEMCLOUD_ACL_USER_SID)",
-    `$systemSid = [System.Security.Principal.SecurityIdentifier]::new('${WINDOWS_SYSTEM_SID}')`,
-    "if ($kind -eq 'dir') {",
-    "  $info = [System.IO.DirectoryInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit",
-    "  $prop = [System.Security.AccessControl.PropagationFlags]::None",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "} else {",
-    "  $info = [System.IO.FileInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "}",
-    "$acl.SetAccessRuleProtection($true, $false)",
-    "foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {",
-    "  [void]$acl.RemoveAccessRuleSpecific($rule)",
-    "}",
-    "$acl.AddAccessRule($userRule)",
-    "$acl.AddAccessRule($systemRule)",
-    "$info.SetAccessControl($acl)",
-    "try {",
-    "  $ownerAcl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)",
-    "  if ($ownerAcl.GetOwner([System.Security.Principal.SecurityIdentifier]) -ne $userSid) {",
-    "    $ownerAcl.SetOwner($userSid)",
-    "    $info.SetAccessControl($ownerAcl)",
-    "  }",
-    "} catch {}",
-    "$info.Refresh()",
-    "$verify = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "if (-not $verify.AreAccessRulesProtected) { throw 'fs_security_permissions_unsafe' }",
-    "$sawUser = $false",
-    "foreach ($rule in @($verify.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {",
-    "  if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { throw 'fs_security_permissions_unsafe' }",
-    "  $sidValue = $rule.IdentityReference.Value.ToUpperInvariant()",
-    "  if ($sidValue -ne $userSid.Value.ToUpperInvariant() -and $sidValue -ne $systemSid.Value.ToUpperInvariant()) { throw 'fs_security_permissions_unsafe' }",
-    "  if ($sidValue -eq $userSid.Value.ToUpperInvariant()) { $sawUser = $true }",
-    "}",
-    "if (-not $sawUser) { throw 'fs_security_permissions_unsafe' }",
-  ].join("\n");
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  const resolvedTarget = path.win32.resolve(targetPath);
+  if (/[\0\r\n]/.test(resolvedTarget)) {
+    throw new Error("fs_security_windows_acl_apply_failed");
+  }
+
+  let foreignSids: string[] = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  const tmpAclFile = path.join(
+    os.tmpdir(),
+    `om-cred-acl-${process.pid}-${randomUUID()}.acl`,
+  );
+  try {
+    const saved = runner("icacls", [resolvedTarget, "/save", tmpAclFile, "/L"]);
+    if (!saved.error && saved.status === 0) {
+      const bytes = readFileSync(tmpAclFile);
+      foreignSids = extractForeignExplicitSidsFromSddl(
+        decodeWindowsBuffer(bytes),
+        [userSid, SYSTEM_SID],
+      );
+    }
+  } catch {
+    foreignSids = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  } finally {
+    rmSync(tmpAclFile, { force: true });
+  }
+
   const result = runner(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      encoded,
-    ],
-    {
-      MEMCLOUD_ACL_TARGET: targetPath,
-      MEMCLOUD_ACL_KIND: kind,
-      MEMCLOUD_ACL_USER_SID: userSid,
-    },
+    "icacls",
+    buildWindowsPrivateIcaclsArgs(resolvedTarget, kind, userSid, foreignSids),
   );
   if (result.error || result.status !== 0) {
     throw new Error("fs_security_windows_acl_apply_failed");
   }
+
+  // Mandatory post-apply SDDL verification so plaintext credentials never ship
+  // with surviving foreign SIDs, inherited ACEs, Deny ACEs, or unmapped aliases.
+  const verifyTmpFile = path.join(
+    os.tmpdir(),
+    `om-cred-acl-verify-${process.pid}-${randomUUID()}.acl`,
+  );
+  try {
+    const verified = runner("icacls", [
+      resolvedTarget,
+      "/save",
+      verifyTmpFile,
+      "/L",
+    ]);
+    if (verified.error || verified.status !== 0) {
+      throw new Error("fs_security_windows_acl_apply_failed");
+    }
+    const verifiedBytes = readFileSync(verifyTmpFile);
+    assertSddlPrivateDacl(decodeWindowsBuffer(verifiedBytes), [
+      userSid,
+      SYSTEM_SID,
+    ]);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "fs_security_windows_acl_apply_failed"
+    ) {
+      throw error;
+    }
+    throw new Error("fs_security_windows_acl_apply_failed", { cause: error });
+  } finally {
+    rmSync(verifyTmpFile, { force: true });
+  }
+
+  // Best-effort owner alignment (elevated tokens without SeRestorePrivilege
+  // may reject reassigning owner from Administrators to userSid).
+  try {
+    runner("icacls", [resolvedTarget, "/setowner", `*${userSid}`, "/L"]);
+  } catch {
+    // ignore owner alignment failure
+  }
+  invalidateWindowsAclCacheForPath(targetPath);
 }
 
 /** 文件后端：明文 JSON，权限 0600 */

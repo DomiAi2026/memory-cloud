@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  defaultRuntimeReadyAttempts,
   ensureRuntimeProcess,
   stopRuntimeProcess,
 } from "./runtime-launcher.js";
@@ -310,5 +311,38 @@ describe("ensureRuntimeProcess", () => {
       }),
     ).resolves.toBe("stopped");
     expect(shutdownRuntime).toHaveBeenCalledOnce();
+  });
+
+  it("aligns default Windows readiness budget above CoreSupervisor 60s", () => {
+    expect(defaultRuntimeReadyAttempts("win32")).toBe(360);
+    expect(defaultRuntimeReadyAttempts("darwin")).toBe(120);
+    expect(defaultRuntimeReadyAttempts("linux")).toBe(120);
+  });
+
+  it("retries transient runtime_identity_unavailable while waiting for spawned Runtime", async () => {
+    const dataDir = await mkdtemp(
+      path.join(tmpdir(), "runtime-launcher-probe-"),
+    );
+    let calls = 0;
+    const child = fakeChild();
+    await expect(
+      ensureRuntimeProcess({
+        dataDir,
+        launch: { command: "/app/runtime", args: ["serve"] },
+        attempts: 100,
+        delayMs: 5,
+        spawnProcess: vi.fn(() => {
+          void writeService(dataDir);
+          return child;
+        }),
+        processIsAlive: () => true,
+        probeIdentity: async () => {
+          calls += 1;
+          if (calls < 3) throw new Error("ECONNRESET");
+          return identity("runtime");
+        },
+      }),
+    ).resolves.toBe("started");
+    expect(calls).toBeGreaterThanOrEqual(3);
   });
 });

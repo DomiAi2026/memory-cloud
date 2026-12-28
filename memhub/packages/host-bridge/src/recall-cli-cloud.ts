@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { cloudPolicyMessage } from "./cloud-policy.js";
 import { dataDir as resolveDefaultDataDir } from "./cloud-config.js";
+import { isLoopbackHostname } from "./cloud-target.js";
 import { normalizeCloudBaseUrl } from "./cloud-token-source.js";
 import { CONTEXT_RECEIPTS } from "./context-receipt.js";
 import { isAnyPathExcluded } from "./path-exclusions.js";
@@ -34,6 +35,11 @@ export interface CloudRecallPayload {
 
 export const CLOUD_DEFAULT_LIMIT = 10;
 export const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
+
+// Uses Node 24's built-in fetch() with zero extra proxy dependencies (no undici
+// dep in package.json). HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY are honored
+// when NODE_USE_ENV_PROXY=1 is active (set by default in bin/memcloud and
+// bin/memcloud.cmd).
 const CLOUD_USAGE =
   "ONE_MEMORY_CLOUD_BASE_URL must be an http(s) origin, " +
   "for example https://memory.example.cn";
@@ -263,6 +269,16 @@ export async function recallFromCloud(
   const baseUrl = normalizeCloudBaseUrl(rawBaseUrl);
   if (baseUrl === null) {
     return { stdout: `${CLOUD_USAGE}\n${usage}\n`, exitCode: 2 };
+  }
+  const parsedBaseUrl = new URL(baseUrl);
+  if (
+    parsedBaseUrl.protocol === "http:" &&
+    !isLoopbackHostname(parsedBaseUrl.hostname)
+  ) {
+    return {
+      stdout: `ONE_MEMORY_CLOUD_BASE_URL must use https for non-loopback hosts\n${usage}\n`,
+      exitCode: 2,
+    };
   }
 
   const host =

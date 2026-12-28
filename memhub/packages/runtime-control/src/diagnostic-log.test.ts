@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -16,6 +17,7 @@ import { strFromU8, unzipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  applyWindowsPrivateAclSyncWithRunner,
   DiagnosticLogger,
   diagnosticError,
   diagnosticEvent,
@@ -935,5 +937,88 @@ describe("diagnostic log", () => {
       outcome: "failed",
     });
     expect(await readdir(outside)).toEqual([]);
+  });
+
+  it("applies Windows sync ACL via unelevated icacls /save + /inheritance:r and rejects symlink log files", async () => {
+    const tmp = await root();
+    const target = "D:\\a\\_temp\\logs\\diagnostic-runtime.jsonl";
+    const userSid = "S-1-5-21-100-200-300-1001";
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    let applyArgs: readonly string[] = [];
+    const ok = applyWindowsPrivateAclSyncWithRunner(target, "file", {
+      platform: "win32",
+      runSync: (command, args) => {
+        calls.push({ command, args });
+        if (command === "whoami") {
+          return { status: 0, stdout: `"PC\\王","${userSid}"\r\n`, stderr: "" };
+        }
+        if (command === "icacls" && args[1] === "/save") {
+          expect(args[0]).toBe("D:\\a\\_temp\\logs\\diagnostic-runtime.jsonl");
+          expect(args[3]).toBe("/L");
+          writeFileSync(
+            args[2],
+            Buffer.from(
+              `\uFEFFdiagnostic-runtime.jsonl\r\nD:AI(A;;FA;;;WD)(D;;FR;;;BU)(A;ID;FA;;;BA)(A;;FA;;;${userSid})\r\n`,
+              "utf16le",
+            ),
+          );
+          return { status: 0 };
+        }
+        if (command === "icacls" && args[1] === "/inheritance:r") {
+          applyArgs = args;
+          return { status: 0 };
+        }
+        if (command === "icacls" && args[1] === "/setowner") {
+          expect(args[2]).toBe(`*${userSid}`);
+          expect(args[3]).toBe("/L");
+          return { status: 5 };
+        }
+        return { status: 1 };
+      },
+    });
+    expect(ok).toBe(true);
+    expect(applyArgs).toEqual([
+      "D:\\a\\_temp\\logs\\diagnostic-runtime.jsonl",
+      "/inheritance:r",
+      "/remove:d",
+      `*${userSid}`,
+      "/remove:d",
+      "*S-1-5-18",
+      "/grant:r",
+      `*${userSid}:F`,
+      "/grant:r",
+      "*S-1-5-18:F",
+      "/remove",
+      "*S-1-1-0",
+      "/remove",
+      "*S-1-5-32-545",
+      "/L",
+    ]);
+    expect(calls.some((c) => c.command === "powershell.exe")).toBe(false);
+    expect(
+      calls.some((c) => c.command === "icacls" && c.args[1] === "/restore"),
+    ).toBe(false);
+
+    // Sync writer must refuse symlinked diagnostic log files.
+    const dataDir = await root();
+    const logsDir = path.join(dataDir, "logs");
+    await mkdir(logsDir, { recursive: true });
+    const outsideFile = path.join(tmp, "outside.jsonl");
+    await writeFile(outsideFile, "untouched\n", "utf8");
+    await symlink(outsideFile, path.join(logsDir, "diagnostic-desktop.jsonl"));
+    writeDiagnosticEventSync(
+      {
+        dataDir,
+        service: "desktop",
+        sessionId: "55555555-5555-4555-8555-555555555555",
+      },
+      {
+        level: "error",
+        component: "desktop.lifecycle",
+        event: "desktop.early_start_failed",
+        outcome: "failed",
+      },
+    );
+    expect(await readFile(outsideFile, "utf8")).toBe("untouched\n");
   });
 });

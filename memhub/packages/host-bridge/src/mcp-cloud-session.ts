@@ -37,6 +37,11 @@ interface JsonRpcResponse {
 
 const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
 
+// Uses Node 24's built-in fetch() with zero extra proxy dependencies (no undici
+// dep in package.json). HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY are honored
+// when NODE_USE_ENV_PROXY=1 is active (set by default in bin/memcloud and
+// bin/memcloud.cmd).
+
 function resolveCloudTimeoutMs(env?: NodeJS.ProcessEnv): number {
   const raw = env?.MEMCLOUD_TIMEOUT_MS || env?.MEMCLOUD_CLIENT_TIMEOUT_MS;
   if (raw) {

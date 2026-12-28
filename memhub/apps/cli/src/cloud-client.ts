@@ -1,8 +1,10 @@
 /**
  * 云端 API 的最小 HTTP 客户端。
  *
- * 只用 Node 内置 fetch，不引入 axios —— CLI 是 Bootstrap 包，依赖越少越好
+ * 只用 Node 24 内置 fetch，不引入 axios 或 undici —— CLI 是 Bootstrap 包，依赖越少越好
  * （见 docs/INSTALLATION.md：npm install 只装 Bootstrap CLI）。
+ * 代理支持依赖 Node 24 内置 `NODE_USE_ENV_PROXY=1`（打包后的 `bin/memcloud` 与
+ * `bin/memcloud.cmd` 已默认开启），自动识别 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`。
  */
 import { mapTokenResponse, type CloudClient, type DeviceCode } from "./cloud-login.js";
 
@@ -22,10 +24,29 @@ export interface CloudClientOptions {
   timeoutMs?: number;
 }
 
-function normalizeBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/+$/, "");
-  if (!/^https?:\/\//.test(trimmed)) {
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  );
+}
+
+export function normalizeBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
     throw new Error(`云端地址必须是 http(s) URL：${baseUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`云端地址必须是 http(s) URL：${baseUrl}`);
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
+    throw new Error(`云端地址在非回环主机上必须使用 https：${baseUrl}`);
   }
   return trimmed;
 }
@@ -264,6 +285,7 @@ export function createCloudClient(options: CloudClientOptions): CloudClient {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
+        redirect: "error",
         signal: controller.signal,
       });
     } finally {

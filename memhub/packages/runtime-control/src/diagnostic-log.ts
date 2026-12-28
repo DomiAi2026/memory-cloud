@@ -6,9 +6,9 @@ import {
   constants,
   lstatSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
-  statSync,
 } from "node:fs";
 import {
   appendFile,
@@ -26,9 +26,15 @@ import os from "node:os";
 import path from "node:path";
 import { strToU8, zipSync } from "fflate";
 import {
+  buildWindowsPrivateIcaclsArgs,
+  DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS,
+  decodeWindowsBuffer,
   ensurePrivateDirectory,
   ensurePrivateFile,
+  extractForeignExplicitSidsFromSddl,
+  invalidateWindowsAclCacheForPath,
   renameWithRetry,
+  SYSTEM_SID,
 } from "./fs-security.js";
 
 export const DIAGNOSTIC_SCHEMA_VERSION = 1 as const;
@@ -322,72 +328,118 @@ export class DiagnosticLogger {
   }
 }
 
-function applyWindowsPrivateAclSync(
-  targetPath: string,
-  kind: "dir" | "file",
-): void {
-  if (process.platform !== "win32") return;
-  const whoami = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], {
+let cachedWindowsUserSid: string | null = null;
+
+export type WindowsSyncAclRunner = (
+  command: string,
+  args: readonly string[],
+) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
+
+function defaultWindowsSyncAclRunner(command: string, args: readonly string[]) {
+  const result = spawnSync(command, args, {
     encoding: "utf8",
     windowsHide: true,
     shell: false,
   });
-  if (whoami.status !== 0) return;
-  const line = whoami.stdout
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .find(Boolean);
-  const match = line?.match(/^"([^"]*)","(S-1-[0-9-]+)"$/i);
-  if (!match) return;
-  const userSid = match[2].toUpperCase();
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$target = $env:MEMCLOUD_ACL_TARGET",
-    "$kind = $env:MEMCLOUD_ACL_KIND",
-    "$userSid = [System.Security.Principal.SecurityIdentifier]::new($env:MEMCLOUD_ACL_USER_SID)",
-    "$systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')",
-    "if ($kind -eq 'dir') {",
-    "  $info = [System.IO.DirectoryInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit",
-    "  $prop = [System.Security.AccessControl.PropagationFlags]::None",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "} else {",
-    "  $info = [System.IO.FileInfo]::new($target)",
-    "  $acl = $info.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)",
-    "  $userRule = [System.Security.AccessControl.FileSystemAccessRule]::new($userSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "  $systemRule = [System.Security.AccessControl.FileSystemAccessRule]::new($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "}",
-    "$acl.SetAccessRuleProtection($true, $false)",
-    "foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {",
-    "  [void]$acl.RemoveAccessRuleSpecific($rule)",
-    "}",
-    "$acl.AddAccessRule($userRule)",
-    "$acl.AddAccessRule($systemRule)",
-    "$info.SetAccessControl($acl)",
-  ].join("\n");
-  spawnSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      Buffer.from(script, "utf16le").toString("base64"),
-    ],
-    {
-      shell: false,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        MEMCLOUD_ACL_TARGET: targetPath,
-        MEMCLOUD_ACL_KIND: kind,
-        MEMCLOUD_ACL_USER_SID: userSid,
-      },
-    },
+  return {
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : "",
+    stderr: typeof result.stderr === "string" ? result.stderr : "",
+    ...(result.error ? { error: result.error } : {}),
+  };
+}
+
+/**
+ * Apply a protected private DACL (`{userSid, S-1-5-18}` FullControl) without
+ * requiring `SeRestorePrivilege`: probe explicit foreign SIDs via `icacls /save /L`,
+ * run single-call `icacls /inheritance:r /remove:d /grant:r /remove /L`, and
+ * attempt best-effort `/setowner`.
+ * Exposed with injectable `platform`/`runSync` for deterministic cross-platform unit tests.
+ */
+export function applyWindowsPrivateAclSyncWithRunner(
+  targetPath: string,
+  kind: "dir" | "file",
+  options: {
+    platform?: NodeJS.Platform;
+    runSync?: WindowsSyncAclRunner;
+  } = {},
+): boolean {
+  if ((options.platform ?? process.platform) !== "win32") return false;
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+      return false;
+    }
+  }
+  const usingDefaultRunner = options.runSync === undefined;
+  const runSync = options.runSync ?? defaultWindowsSyncAclRunner;
+  let userSid = usingDefaultRunner ? cachedWindowsUserSid : null;
+  if (userSid === null) {
+    const whoami = runSync("whoami", ["/user", "/fo", "csv", "/nh"]);
+    if (whoami.error || whoami.status !== 0) return false;
+    const line = (whoami.stdout ?? "")
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .find(Boolean);
+    const match = line?.match(/^"([^"]*)","(S-1-[0-9-]+)"$/i);
+    if (!match) return false;
+    userSid = match[2].toUpperCase();
+    if (usingDefaultRunner) cachedWindowsUserSid = userSid;
+  }
+  const resolvedTarget = path.win32.resolve(targetPath);
+  if (/[\0\r\n]/.test(resolvedTarget)) return false;
+
+  let foreignSids: string[] = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  const tmpAclFile = path.join(
+    os.tmpdir(),
+    `om-diag-acl-${process.pid}-${randomUUID()}.acl`,
   );
+  try {
+    const saved = runSync("icacls", [resolvedTarget, "/save", tmpAclFile, "/L"]);
+    if (!saved.error && saved.status === 0) {
+      const bytes = readFileSync(tmpAclFile);
+      foreignSids = extractForeignExplicitSidsFromSddl(
+        decodeWindowsBuffer(bytes),
+        [userSid, SYSTEM_SID],
+      );
+    }
+  } catch {
+    foreignSids = [...DEFAULT_WINDOWS_FOREIGN_REMOVE_SIDS];
+  } finally {
+    try {
+      rmSync(tmpAclFile, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  let applied = false;
+  try {
+    const result = runSync(
+      "icacls",
+      buildWindowsPrivateIcaclsArgs(resolvedTarget, kind, userSid, foreignSids),
+    );
+    applied = !result.error && result.status === 0;
+  } catch {
+    // Best-effort sync diagnostic hardening must never crash the caller.
+  }
+  if (!applied) return false;
+
+  try {
+    runSync("icacls", [resolvedTarget, "/setowner", `*${userSid}`, "/L"]);
+  } catch {
+    // Best-effort owner alignment.
+  }
+  invalidateWindowsAclCacheForPath(targetPath);
+  return true;
+}
+
+function applyWindowsPrivateAclSync(
+  targetPath: string,
+  kind: "dir" | "file",
+): void {
+  applyWindowsPrivateAclSyncWithRunner(targetPath, kind);
 }
 
 /** Persist one fatal startup event before Electron can terminate the process. */
@@ -422,9 +474,12 @@ export function writeDiagnosticEventSync(
     }
     const target = path.join(directory, `diagnostic-${options.service}.jsonl`);
     const line = `${JSON.stringify(event)}\n`;
-    let current: ReturnType<typeof statSync> | null = null;
+    let current: ReturnType<typeof lstatSync> | null = null;
     try {
-      current = statSync(target);
+      current = lstatSync(target);
+      if (current.isSymbolicLink() || !current.isFile()) {
+        fail("diagnostic_file_unsafe");
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }

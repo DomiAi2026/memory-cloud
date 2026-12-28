@@ -136,7 +136,66 @@ function Exit-WithCode {
   if ($script:RunningAsScriptFile) {
     exit $Code
   }
+  if ([string]::IsNullOrEmpty($Message)) {
+    throw "$($script:Product): exit code $Code"
+  }
   throw "$($script:Product): $Message (exit code $Code)"
+}
+
+function Format-ServiceFailureDetail {
+  param([AllowNull()][object[]]$Output = @())
+  if ($null -eq $Output -or $Output.Count -eq 0) {
+    return ''
+  }
+  $raw = (($Output | ForEach-Object { "$_" }) -join "`n").Trim()
+  if (-not $raw) {
+    return ''
+  }
+  $startIdx = $raw.IndexOf('{')
+  $endIdx = $raw.LastIndexOf('}')
+  if ($startIdx -ge 0 -and $endIdx -gt $startIdx) {
+    $jsonText = $raw.Substring($startIdx, $endIdx - $startIdx + 1)
+    try {
+      $parsed = $jsonText | ConvertFrom-Json -ErrorAction Stop
+      $code = [string](Get-ObjProp -Obj $parsed -Name 'code')
+      $nextStep = [string](Get-ObjProp -Obj $parsed -Name 'next_step')
+      $message = [string](Get-ObjProp -Obj $parsed -Name 'message')
+      $parts = [System.Collections.Generic.List[string]]::new()
+      if (-not [string]::IsNullOrWhiteSpace($code)) {
+        $parts.Add(($code -replace '\s+', ' ').Trim())
+      }
+      $detail = if (-not [string]::IsNullOrWhiteSpace($nextStep)) { $nextStep } else { $message }
+      if (-not [string]::IsNullOrWhiteSpace($detail)) {
+        $parts.Add(($detail -replace '\s+', ' ').Trim())
+      }
+      if ($parts.Count -gt 0) {
+        return ($parts -join ' - ')
+      }
+    } catch {
+      # Fall back to regex extraction for mangled JSON before plain text.
+      $codeMatch = [System.Text.RegularExpressions.Regex]::Match($jsonText, '"code"\s*:\s*"([^"]+)"')
+      if ($codeMatch.Success) {
+        $nextMatch = [System.Text.RegularExpressions.Regex]::Match($jsonText, '"next_step"\s*:\s*"([^"]*)"')
+        $msgMatch = [System.Text.RegularExpressions.Regex]::Match($jsonText, '"message"\s*:\s*"([^"]*)"')
+        $detailText = if ($nextMatch.Success -and -not [string]::IsNullOrWhiteSpace($nextMatch.Groups[1].Value)) {
+          $nextMatch.Groups[1].Value
+        } elseif ($msgMatch.Success -and -not [string]::IsNullOrWhiteSpace($msgMatch.Groups[1].Value)) {
+          $msgMatch.Groups[1].Value
+        } else {
+          ''
+        }
+        if ($detailText) {
+          return "$($codeMatch.Groups[1].Value) - $(($detailText -replace '\s+', ' ').Trim())"
+        }
+        return $codeMatch.Groups[1].Value
+      }
+    }
+  }
+  $collapsed = ($raw -replace '\s+', ' ').Trim()
+  if ($collapsed.Length -gt 300) {
+    return $collapsed.Substring(0, 297) + '...'
+  }
+  return $collapsed
 }
 
 function Die-I18n {
@@ -1150,7 +1209,7 @@ function Install-RuntimeZip {
       $ErrorActionPreference = 'Continue'
       try {
         $global:LASTEXITCODE = 0
-        & $existingCmd stop --yes *> $null
+        & $existingCmd stop *> $null
       } catch {
         # Best-effort stop before upgrading
       } finally {
@@ -1597,14 +1656,15 @@ function Invoke-Main {
     if (Test-Path -LiteralPath $cmdPath -PathType Leaf) {
       Write-I18n -Zh '-> \u6ce8\u518c\u540e\u53f0\u670d\u52a1\uff08Windows \u8ba1\u5212\u4efb\u52a1\uff09' -En '-> Registering background service (Task Scheduler)'
       $prevPref = $ErrorActionPreference
+      $prevOutEnc = [Console]::OutputEncoding
       $ErrorActionPreference = 'Continue'
       Show-StepProgress -Zh '\u6b63\u5728\u542f\u52a8\u540e\u53f0\u670d\u52a1\u5e76\u7b49\u5f85\u5c31\u7eea...' -En 'Starting background service and waiting for ready...'
       try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $global:LASTEXITCODE = 0
         $serviceOutput = & $cmdPath service-install --install-root $resolvedInstallDir --yes 2>&1
         if ($LASTEXITCODE -ne 0) {
-          $serviceDetail = (($serviceOutput | ForEach-Object { "$_" }) -join ' ').Trim()
-          if ($serviceDetail.Length -gt 240) { $serviceDetail = $serviceDetail.Substring(0, 240) }
+          $serviceDetail = Format-ServiceFailureDetail -Output $serviceOutput
           if ($serviceDetail) {
             Write-I18n `
               -Zh '  \uff08\u7cfb\u7edf\u5b88\u62a4\u6ce8\u518c\u672a\u5b8c\u6210\uff1a{1}\u3002\u53ef\u624b\u52a8\u8fd0\u884c\uff1a{0} start\uff09' `
@@ -1623,6 +1683,7 @@ function Invoke-Main {
           -En '  (Skipped auto-start registration; run manually: {0} start)' `
           -FormatArgs @($script:Product)
       } finally {
+        [Console]::OutputEncoding = $prevOutEnc
         Complete-StepProgress
         $ErrorActionPreference = $prevPref
       }
@@ -1673,7 +1734,11 @@ function Invoke-Main {
         -En 'connect failed (exit code {0}). Installation completed; retry connecting with:' `
         -FormatArgs @($connectCode)
       Write-Info $connectExample
-      Exit-WithCode -Code 11
+      $connectFailureMessage = Format-I18n `
+        -Zh 'connect \u5931\u8d25\uff08\u9000\u51fa\u7801 {0}\uff09\uff0c\u53ef\u624b\u52a8\u91cd\u8bd5\uff1a{1}' `
+        -En 'connect failed (exit code {0}). Retry manually with: {1}' `
+        -FormatArgs @($connectCode, $connectExample.Trim())
+      Exit-WithCode -Code 11 -Message $connectFailureMessage
     } else {
       Write-I18n -Zh '\uff08\u65e0\u4ea4\u4e92\u7ec8\u7aef\uff0c\u8df3\u8fc7\u81ea\u52a8 connect\u3002\u53ef\u76f4\u63a5\u8fd0\u884c\uff1a\uff09' -En '(No interactive terminal; skipped connect. Run manually:)'
       Write-Info $connectExample

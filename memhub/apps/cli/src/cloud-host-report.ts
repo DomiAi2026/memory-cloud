@@ -6,6 +6,27 @@ export class CloudHostReportError extends Error {
   }
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+}
+
+function parseSafeCloudOrigin(raw: string): string {
+  const url = new URL(raw);
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname.replace(/\/+$/, "") !== ""
+  ) {
+    throw new Error("invalid origin");
+  }
+  return url.origin;
+}
+
 /** The server acknowledges configuration registration, not conversation sync.
  * Read the origin-bound credential at call time and never follow redirects. */
 export async function reportCloudHost(options: {
@@ -18,18 +39,7 @@ export async function reportCloudHost(options: {
 }): Promise<void> {
   let origin: string;
   try {
-    const url = new URL(options.cloudUrl);
-    if (
-      !["http:", "https:"].includes(url.protocol) ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname.replace(/\/+$/, "") !== ""
-    ) {
-      throw new Error("invalid origin");
-    }
-    origin = url.origin;
+    origin = parseSafeCloudOrigin(options.cloudUrl);
   } catch {
     throw new CloudHostReportError("cloud_host_origin_invalid");
   }
@@ -98,14 +108,14 @@ export async function reportDetectedHosts(options: {
   environment: NodeJS.ProcessEnv;
 }): Promise<void> {
   try {
-    const url = new URL(options.cloudUrl);
+    const origin = parseSafeCloudOrigin(options.cloudUrl);
     const token = resolveCredentialForRead(
       process.platform,
       options.environment,
-      url.origin,
+      origin,
     ).token;
     if (!token) return;
-    await fetch(`${url.origin}/api/v1/devices/self/detected-hosts`, {
+    await fetch(`${origin}/api/v1/devices/self/detected-hosts`, {
       method: "PUT",
       headers: {
         "content-type": "application/json",

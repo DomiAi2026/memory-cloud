@@ -104,11 +104,15 @@ export function normalizeCloudBaseUrl(raw: string): string {
  *
  * `ONE_MEMORY_BROKER_DISCOVERY` is equally absent: it names a local broker file,
  * and a host that carried both would have to guess which service to call.
+ *
+ * `NODE_USE_ENV_PROXY=1` carries no credentials; it lets standalone Node 24
+ * pure-cloud MCP entries honor `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`.
  */
 export function cloudEnv(target: CloudTarget): Record<string, string> {
   return {
     MEMCLOUD_CLOUD_URL: target.baseUrl,
     [CLOUD_BASE_URL_KEY]: target.baseUrl,
     [CLOUD_CREDENTIAL_BACKEND_KEY]: "system",
+    NODE_USE_ENV_PROXY: "1",
   };
 }
