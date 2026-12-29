@@ -150,7 +150,7 @@ export async function runSdkMigration(
       ...(source?.version
         ? { ONE_MEMORY_MIGRATION_SOURCE_VERSION: source.version }
         : {}),
-      ...(source?.build_number
+      ...(source?.build_number !== undefined && source?.build_number !== null
         ? { ONE_MEMORY_MIGRATION_SOURCE_BUILD: String(source.build_number) }
         : {}),
     },

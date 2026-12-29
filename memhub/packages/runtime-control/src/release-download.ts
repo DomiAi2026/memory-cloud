@@ -169,7 +169,9 @@ export interface ResolvedRuntimeRelease {
 
 export function parseRuntimeReleaseManifest(
   value: unknown,
+  options: { allowLoopbackHttp?: boolean } = {},
 ): RuntimeReleaseManifest {
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
   if (!isObject(value)) throw new Error("release_manifest_invalid");
   const artifacts = value.artifacts;
   if (
@@ -205,7 +207,9 @@ export function parseRuntimeReleaseManifest(
   ) {
     throw new Error("release_protocol_incompatible");
   }
-  const parsed = artifacts.map(parseArtifact);
+  const parsed = artifacts.map((artifact) =>
+    parseArtifact(artifact, allowLoopbackHttp),
+  );
   const identities = new Set<string>();
   for (const artifact of parsed) {
     const identity =
@@ -274,10 +278,71 @@ export function selectRuntimeReleaseArtifact(
   return artifact;
 }
 
-export async function acquireRuntimeDistribution(options: {
+export function selectUpgradeRuntimeArtifact(
+  release: RuntimeReleaseManifest,
+  options: {
+    channel: ReleaseChannel;
+    platform: NodeJS.Platform;
+    arch: string;
+    currentBuildNumber: number;
+    allowDowngrade?: boolean;
+  },
+): RuntimeReleaseArtifact {
+  if (
+    (release.channel !== "stable" && release.channel !== "prerelease") ||
+    release.channel !== options.channel
+  ) {
+    throw new Error("release_channel_mismatch");
+  }
+  if (
+    release.cli_protocol !== CLI_PROTOCOL ||
+    !protocolIncludes(CLI_SUPPORTED_RUNTIME_PROTOCOL, release.runtime_protocol) ||
+    !protocolIncludes(
+      release.supported_runtime_protocol,
+      release.runtime_protocol,
+    ) ||
+    !protocolIncludes(release.supported_cli_protocol, CLI_PROTOCOL)
+  ) {
+    throw new Error("release_protocol_incompatible");
+  }
+  if (
+    options.platform !== "darwin" &&
+    options.platform !== "linux" &&
+    options.platform !== "win32"
+  ) {
+    throw new Error("release_platform_unsupported");
+  }
+  if (options.arch !== "x64" && options.arch !== "arm64") {
+    throw new Error("release_arch_unsupported");
+  }
+  if (!isBuildNumber(options.currentBuildNumber)) {
+    throw new Error("release_current_build_invalid");
+  }
+  if (options.allowDowngrade !== true) {
+    if (release.build_number < options.currentBuildNumber) {
+      throw new Error("release_downgrade_refused");
+    }
+    if (release.build_number === options.currentBuildNumber) {
+      throw new Error("release_not_newer");
+    }
+  }
+  const artifact = release.artifacts.find(
+    (candidate): candidate is RuntimeReleaseArtifact =>
+      candidate.kind === "runtime" &&
+      candidate.platform === options.platform &&
+      candidate.arch === options.arch,
+  );
+  if (!artifact) throw new Error("release_artifact_unavailable");
+  return artifact;
+}
+
+type ReleaseArtifactSelection =
+  | { kind: "exact"; version: string }
+  | { kind: "upgrade"; currentBuildNumber: number; allowDowngrade?: boolean };
+
+interface AcquireCommonOptions {
   manifestUrl: string;
   fallbackManifestUrls?: readonly string[];
-  expectedVersion: string;
   channel: ReleaseChannel;
   platform: NodeJS.Platform;
   arch: string;
@@ -297,12 +362,43 @@ export async function acquireRuntimeDistribution(options: {
   maxUnpackedBytes?: number;
   maxRedirects?: number;
   statfsImpl?: StatfsAvailable;
-}): Promise<AcquiredRuntimeDistribution> {
+  /** Test-only opt-in allowing `http://` exclusively on loopback hosts. */
+  allowLoopbackHttp?: boolean;
+}
+
+export async function acquireRuntimeDistribution(
+  options: AcquireCommonOptions & { expectedVersion: string },
+): Promise<AcquiredRuntimeDistribution> {
+  return acquireRuntimeDistributionWithSelection(options, {
+    kind: "exact",
+    version: options.expectedVersion,
+  });
+}
+
+export async function acquireLatestRuntimeDistribution(
+  options: AcquireCommonOptions & {
+    currentBuildNumber: number;
+    allowDowngrade?: boolean;
+  },
+): Promise<AcquiredRuntimeDistribution> {
+  return acquireRuntimeDistributionWithSelection(options, {
+    kind: "upgrade",
+    currentBuildNumber: options.currentBuildNumber,
+    allowDowngrade: options.allowDowngrade,
+  });
+}
+
+async function acquireRuntimeDistributionWithSelection(
+  options: AcquireCommonOptions,
+  selection: ReleaseArtifactSelection,
+): Promise<AcquiredRuntimeDistribution> {
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
   const candidates = buildCandidateManifestUrls(
     options.manifestUrl,
     options.fallbackManifestUrls,
+    allowLoopbackHttp,
   );
-  const resolved = await resolveRuntimeRelease(options);
+  const resolved = await resolveRuntimeReleaseWithSelection(options, selection);
   const { release, artifact } = resolved;
   const httpGet = options.httpGet ?? defaultHttpGet;
   const maxArtifactBytes = options.maxArtifactBytes ?? 2 * 1024 * 1024 * 1024;
@@ -355,8 +451,16 @@ export async function acquireRuntimeDistribution(options: {
       let candidateArtifact = activeArtifact;
       let targetArtifactUrl =
         idx === activeStartIdx
-          ? resolveArtifactReference(candidateArtifact.url, srcManifestUrl)
-          : resolveFallbackArtifactReference(candidateArtifact, srcManifestUrl);
+          ? resolveArtifactReference(
+              candidateArtifact.url,
+              srcManifestUrl,
+              allowLoopbackHttp,
+            )
+          : resolveFallbackArtifactReference(
+              candidateArtifact,
+              srcManifestUrl,
+              allowLoopbackHttp,
+            );
 
       try {
         await downloadArtifactWithRetry(targetArtifactUrl, archive, candidateArtifact, {
@@ -373,6 +477,7 @@ export async function acquireRuntimeDistribution(options: {
           finalSourceStallMs: options.finalSourceStallMs ?? 30_000,
           maxSameSourceRetries: options.maxSameSourceRetries ?? 3,
           onProgress: options.onProgress,
+          allowLoopbackHttp,
         });
         downloaded = true;
         activeRelease = candidateRelease;
@@ -389,6 +494,7 @@ export async function acquireRuntimeDistribution(options: {
             srcManifestUrl,
             {
               ...options,
+              selection,
               httpGet,
               allowedHosts: options.allowedHosts,
             },
@@ -404,6 +510,7 @@ export async function acquireRuntimeDistribution(options: {
           targetArtifactUrl = resolveArtifactReference(
             candidateArtifact.url,
             srcManifestUrl,
+            allowLoopbackHttp,
           );
           try {
             await downloadArtifactWithRetry(
@@ -424,6 +531,7 @@ export async function acquireRuntimeDistribution(options: {
                 finalSourceStallMs: options.finalSourceStallMs ?? 30_000,
                 maxSameSourceRetries: options.maxSameSourceRetries ?? 3,
                 onProgress: options.onProgress,
+                allowLoopbackHttp,
               },
             );
             downloaded = true;
@@ -488,16 +596,17 @@ export async function acquireRuntimeDistribution(options: {
 function buildCandidateManifestUrls(
   primaryRaw: string,
   fallbacksRaw?: readonly string[],
+  allowLoopbackHttp = false,
 ): URL[] {
   const candidates: URL[] = [];
   const seen = new Set<string>();
-  const primary = trustedUrl(primaryRaw);
+  const primary = validateManifestUrl(primaryRaw, { allowLoopbackHttp });
   candidates.push(primary);
   seen.add(primary.href);
   for (const raw of fallbacksRaw ?? []) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    const parsed = trustedUrl(trimmed);
+    const parsed = validateManifestUrl(trimmed, { allowLoopbackHttp });
     if (!seen.has(parsed.href)) {
       seen.add(parsed.href);
       candidates.push(parsed);
@@ -520,34 +629,72 @@ function sourceAllowedHosts(
   return new Set(defaultHosts.map(normalizedHost));
 }
 
-function isForbiddenRawStorageHost(hostname: string): boolean {
+export function isForbiddenRawStorageHost(hostname: string): boolean {
   const host = normalizedHost(hostname).replace(/\.+$/, "");
   if (!host) return false;
   if (host === "storage.googleapis.com") return true;
   return FORBIDDEN_RAW_STORAGE_SUFFIXES.some((suffix) => host.endsWith(suffix));
 }
 
-function resolveArtifactReference(rawUrl: string, manifestUrl: URL): URL {
-  if (SAFE_FILE_NAME.test(rawUrl)) {
-    return trustedUrl(new URL(rawUrl, manifestUrl).href);
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizedHost(hostname);
+  return (
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "::1" ||
+    host === "[::1]"
+  );
+}
+
+/**
+ * Validate a candidate manifest or download URL.
+ * Production always enforces `https://`, rejects credentials/fragments, and
+ * rejects raw object-storage domains (e.g. `*.r2.dev`,
+ * `*.r2.cloudflarestorage.com`). Loopback `http://` is permitted only when
+ * callers explicitly pass `{ allowLoopbackHttp: true }` for local tests.
+ */
+export function validateManifestUrl(
+  raw: string,
+  options: { allowLoopbackHttp?: boolean } = {},
+): URL {
+  const url = trustedUrl(raw, options.allowLoopbackHttp === true);
+  if (isForbiddenRawStorageHost(url.hostname)) {
+    throw new Error("release_url_untrusted");
   }
-  return trustedUrl(rawUrl);
+  return url;
+}
+
+function resolveArtifactReference(
+  rawUrl: string,
+  manifestUrl: URL,
+  allowLoopbackHttp = false,
+): URL {
+  if (SAFE_FILE_NAME.test(rawUrl)) {
+    return validateManifestUrl(
+      new URL(rawUrl, manifestUrl).href,
+      { allowLoopbackHttp },
+    );
+  }
+  return validateManifestUrl(rawUrl, { allowLoopbackHttp });
 }
 
 function resolveFallbackArtifactReference(
   artifact: RuntimeReleaseArtifact,
   fallbackManifestUrl: URL,
+  allowLoopbackHttp = false,
 ): URL {
   const rel = SAFE_FILE_NAME.test(artifact.url)
     ? artifact.url
     : artifact.filename;
-  return trustedUrl(new URL(rel, fallbackManifestUrl).href);
+  return validateManifestUrl(new URL(rel, fallbackManifestUrl).href, {
+    allowLoopbackHttp,
+  });
 }
 
 async function resolveSingleRuntimeRelease(
   manifestUrl: URL,
   options: {
-    expectedVersion: string;
+    selection: ReleaseArtifactSelection;
     channel: ReleaseChannel;
     platform: NodeJS.Platform;
     arch: string;
@@ -556,13 +703,18 @@ async function resolveSingleRuntimeRelease(
     manifestTimeoutMs?: number;
     maxManifestBytes?: number;
     maxRedirects?: number;
+    allowLoopbackHttp?: boolean;
   },
 ): Promise<ResolvedRuntimeRelease> {
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
   const allowedHosts = sourceAllowedHosts(manifestUrl, options.allowedHosts);
   const explicitlyAllowedHosts = new Set(
     (options.allowedHosts ?? []).map(normalizedHost),
   );
-  if (!allowedHosts.has(normalizedHost(manifestUrl.hostname))) {
+  if (
+    !allowedHosts.has(normalizedHost(manifestUrl.hostname)) ||
+    isForbiddenRawStorageHost(manifestUrl.hostname)
+  ) {
     throw new Error("release_url_untrusted");
   }
   const httpGet = options.httpGet ?? defaultHttpGet;
@@ -573,6 +725,7 @@ async function resolveSingleRuntimeRelease(
     timeoutMs: options.manifestTimeoutMs ?? 15_000,
     maxBytes: options.maxManifestBytes ?? 1024 * 1024,
     maxRedirects: options.maxRedirects ?? 3,
+    allowLoopbackHttp,
   });
   let releaseValue: unknown;
   try {
@@ -582,14 +735,29 @@ async function resolveSingleRuntimeRelease(
   } catch {
     throw new Error("release_manifest_invalid");
   }
-  const release = parseRuntimeReleaseManifest(releaseValue);
-  const artifact = selectRuntimeReleaseArtifact(release, {
-    version: options.expectedVersion,
-    channel: options.channel,
-    platform: options.platform,
-    arch: options.arch,
+  const release = parseRuntimeReleaseManifest(releaseValue, {
+    allowLoopbackHttp,
   });
-  const artifactUrl = resolveArtifactReference(artifact.url, manifestUrl);
+  const artifact =
+    options.selection.kind === "exact"
+      ? selectRuntimeReleaseArtifact(release, {
+          version: options.selection.version,
+          channel: options.channel,
+          platform: options.platform,
+          arch: options.arch,
+        })
+      : selectUpgradeRuntimeArtifact(release, {
+          channel: options.channel,
+          platform: options.platform,
+          arch: options.arch,
+          currentBuildNumber: options.selection.currentBuildNumber,
+          allowDowngrade: options.selection.allowDowngrade,
+        });
+  const artifactUrl = resolveArtifactReference(
+    artifact.url,
+    manifestUrl,
+    allowLoopbackHttp,
+  );
   const artHost = normalizedHost(artifactUrl.hostname);
   if (!allowedHosts.has(artHost) || isForbiddenRawStorageHost(artHost)) {
     throw new Error("release_url_untrusted");
@@ -602,10 +770,9 @@ async function resolveSingleRuntimeRelease(
   });
 }
 
-export async function resolveRuntimeRelease(options: {
+interface ResolveCommonOptions {
   manifestUrl: string;
   fallbackManifestUrls?: readonly string[];
-  expectedVersion: string;
   channel: ReleaseChannel;
   platform: NodeJS.Platform;
   arch: string;
@@ -614,18 +781,57 @@ export async function resolveRuntimeRelease(options: {
   manifestTimeoutMs?: number;
   maxManifestBytes?: number;
   maxRedirects?: number;
-}): Promise<ResolvedRuntimeRelease> {
+  allowLoopbackHttp?: boolean;
+}
+
+export async function resolveRuntimeRelease(
+  options: ResolveCommonOptions & { expectedVersion: string },
+): Promise<ResolvedRuntimeRelease> {
+  return resolveRuntimeReleaseWithSelection(options, {
+    kind: "exact",
+    version: options.expectedVersion,
+  });
+}
+
+export async function resolveLatestRuntimeRelease(
+  options: ResolveCommonOptions & {
+    currentBuildNumber: number;
+    allowDowngrade?: boolean;
+  },
+): Promise<ResolvedRuntimeRelease> {
+  return resolveRuntimeReleaseWithSelection(options, {
+    kind: "upgrade",
+    currentBuildNumber: options.currentBuildNumber,
+    allowDowngrade: options.allowDowngrade,
+  });
+}
+
+const NON_FALLBACK_SELECTION_ERRORS = new Set([
+  "release_not_newer",
+  "release_downgrade_refused",
+  "release_protocol_incompatible",
+  "release_channel_mismatch",
+  "release_version_mismatch",
+]);
+
+async function resolveRuntimeReleaseWithSelection(
+  options: ResolveCommonOptions,
+  selection: ReleaseArtifactSelection,
+): Promise<ResolvedRuntimeRelease> {
   const candidates = buildCandidateManifestUrls(
     options.manifestUrl,
     options.fallbackManifestUrls,
+    options.allowLoopbackHttp === true,
   );
   let lastError: unknown = null;
-  for (const manifestUrl of candidates) {
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const manifestUrl = candidates[idx];
     try {
-      const resolved = await resolveSingleRuntimeRelease(manifestUrl, options);
-      const remaining = candidates
-        .slice(candidates.indexOf(manifestUrl) + 1)
-        .map((u) => u.href);
+      const resolved = await resolveSingleRuntimeRelease(manifestUrl, {
+        ...options,
+        selection,
+      });
+      const remaining = candidates.slice(idx + 1).map((u) => u.href);
       return remaining.length > 0
         ? Object.freeze({
             ...resolved,
@@ -633,13 +839,19 @@ export async function resolveRuntimeRelease(options: {
           })
         : resolved;
     } catch (err) {
+      if (
+        err instanceof Error &&
+        NON_FALLBACK_SELECTION_ERRORS.has(err.message)
+      ) {
+        throw err;
+      }
       lastError = err;
     }
   }
   throw lastError ?? new Error("release_manifest_invalid");
 }
 
-async function resolveWindowsSystemProxy(targetUrl: string): Promise<string | undefined> {
+export async function resolveWindowsSystemProxy(targetUrl: string): Promise<string | undefined> {
   if (process.platform !== "win32") return undefined;
   try {
     const { stdout } = await execFileAsync(
@@ -742,6 +954,7 @@ async function fetchBytes(
     timeoutMs: number;
     maxBytes: number;
     maxRedirects: number;
+    allowLoopbackHttp?: boolean;
   },
 ): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
@@ -791,6 +1004,7 @@ async function downloadArtifactWithRetry(
     finalSourceStallMs: number;
     maxSameSourceRetries: number;
     onProgress?: (event: ReleaseDownloadProgressEvent) => void;
+    allowLoopbackHttp?: boolean;
   },
 ): Promise<void> {
   const maxAttempts = Math.max(1, options.maxSameSourceRetries);
@@ -861,6 +1075,7 @@ async function downloadArtifactAttempt(
     lowSpeedWindowMs: number;
     finalSourceStallMs: number;
     onProgress?: (event: ReleaseDownloadProgressEvent) => void;
+    allowLoopbackHttp?: boolean;
   },
 ): Promise<void> {
   let total = resumeFrom;
@@ -1004,6 +1219,7 @@ async function forResponse(
     explicitlyAllowedHosts: Set<string>;
     timeoutMs: number;
     maxRedirects: number;
+    allowLoopbackHttp?: boolean;
     acceptedStatuses?: Set<number>;
     headers?: Record<string, string>;
     watchStream?: (controller: AbortController) => {
@@ -1039,7 +1255,9 @@ async function forResponse(
         }
         const location = response.headers.location;
         if (!location) throw new Error("release_redirect_invalid");
-        current = trustedUrl(new URL(location, current).href);
+        current = validateManifestUrl(new URL(location, current).href, {
+          allowLoopbackHttp: options.allowLoopbackHttp === true,
+        });
         continue;
       }
       if (!accepted.has(response.status)) {
@@ -1409,7 +1627,10 @@ async function assertDiskSpace(
   }
 }
 
-function parseArtifact(value: unknown): ReleaseArtifact {
+function parseArtifact(
+  value: unknown,
+  allowLoopbackHttp = false,
+): ReleaseArtifact {
   if (!isObject(value)) throw new Error("release_manifest_invalid");
   if (value.kind === "desktop") {
     if (
@@ -1427,7 +1648,7 @@ function parseArtifact(value: unknown): ReleaseArtifact {
     ) {
       throw new Error("release_manifest_invalid");
     }
-    validManifestArtifactUrl(value.url);
+    validManifestArtifactUrl(value.url, allowLoopbackHttp);
     return value as unknown as DesktopReleaseArtifact;
   }
   if (value.kind === "metadata") {
@@ -1443,7 +1664,7 @@ function parseArtifact(value: unknown): ReleaseArtifact {
     ) {
       throw new Error("release_manifest_invalid");
     }
-    validManifestArtifactUrl(value.url);
+    validManifestArtifactUrl(value.url, allowLoopbackHttp);
     return value as unknown as MetadataReleaseArtifact;
   }
   const expectedFormat = value.platform === "win32" ? "zip" : "tar.gz";
@@ -1465,24 +1686,32 @@ function parseArtifact(value: unknown): ReleaseArtifact {
   ) {
     throw new Error("release_manifest_invalid");
   }
-  validManifestArtifactUrl(value.url);
+  validManifestArtifactUrl(value.url, allowLoopbackHttp);
   return value as unknown as RuntimeReleaseArtifact;
 }
 
-function validManifestArtifactUrl(raw: string): void {
+function validManifestArtifactUrl(
+  raw: string,
+  allowLoopbackHttp = false,
+): void {
   if (SAFE_FILE_NAME.test(raw)) return;
-  trustedUrl(raw);
+  trustedUrl(raw, allowLoopbackHttp);
 }
 
-function trustedUrl(raw: string): URL {
+function trustedUrl(raw: string, allowLoopbackHttp = false): URL {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     throw new Error("release_url_invalid");
   }
+  const protocolOk =
+    url.protocol === "https:" ||
+    (allowLoopbackHttp &&
+      url.protocol === "http:" &&
+      isLoopbackHost(url.hostname));
   if (
-    url.protocol !== "https:" ||
+    !protocolOk ||
     url.username !== "" ||
     url.password !== "" ||
     url.hash !== ""

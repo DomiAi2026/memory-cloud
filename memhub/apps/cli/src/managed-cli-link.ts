@@ -30,6 +30,13 @@ function assertSafeCmdValue(value: string): string {
   return value;
 }
 
+function containsNonAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) > 127) return true;
+  }
+  return false;
+}
+
 export function windowsCliShimContent(
   installRoot: string,
   binDirectory: string,
@@ -39,10 +46,16 @@ export function windowsCliShimContent(
   const safeTargetPath = assertSafeCmdValue(targetPath);
   const paths = pathsFor("win32", safeInstallRoot);
   const defaultBin = paths.join(safeInstallRoot, "bin");
+  const hasNonAscii =
+    containsNonAscii(installRoot) ||
+    containsNonAscii(binDirectory) ||
+    containsNonAscii(targetPath);
+  const codePageLine = hasNonAscii ? ["chcp 65001 >nul"] : [];
   if (sameFilePath(binDirectory, defaultBin, "win32")) {
     return [
       "@echo off",
       "setlocal",
+      ...codePageLine,
       'for %%I in ("%~dp0..") do set "ONE_MEMORY_INSTALL_ROOT=%%~fI"',
       '"%~dp0..\\current\\bin\\node.exe" "%~dp0..\\current\\bin\\memcloud.cjs" %*',
       "exit /b %ERRORLEVEL%",
@@ -65,6 +78,7 @@ export function windowsCliShimContent(
   return [
     "@echo off",
     "setlocal",
+    ...codePageLine,
     `set "ONE_MEMORY_INSTALL_ROOT=${escapeCmdPercent(safeInstallRoot)}"`,
     `${formatExpr(nodeTarget)} ${formatExpr(entryTarget)} %*`,
     "exit /b %ERRORLEVEL%",

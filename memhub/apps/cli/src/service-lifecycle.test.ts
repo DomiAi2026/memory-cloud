@@ -1,15 +1,17 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   installUserService,
   planUserService,
+  priorLaunchAgentDeclarations,
   runtimeInstallLayout,
 } from "@one-memory/runtime-control";
 import { describe, expect, it, vi } from "vitest";
 import {
   applyPreparedServiceInstall,
   inspectLaunchAgentRegistration,
+  inspectServiceFile,
   prepareServiceInstall,
   rollbackPreparedServiceInstall,
   type ServiceLifecycleDependencies,
@@ -167,6 +169,85 @@ describe("macOS service lifecycle", () => {
 
     expect(deps.restart).toHaveBeenCalledOnce();
     expect(deps.install).not.toHaveBeenCalled();
+  });
+
+  it("classifies a prior macOS plist without AbandonProcessGroup as prior_managed and routes to direct migration", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "memhub-prior-plist-"));
+    const layout = runtimeInstallLayout({
+      platform: "darwin",
+      home,
+      installRoot: path.join(home, "runtime", "current"),
+      dataDir: path.join(home, "data"),
+    });
+    const options = { uid: process.getuid?.() ?? 501, environment: {} };
+    const plan = planUserService(layout, options);
+    if (plan.service_file === null) throw new Error("expected ready plan");
+    const priorPlist = priorLaunchAgentDeclarations(layout, {}).find(
+      (candidate) =>
+        candidate !== plan.service_file!.content &&
+        !candidate.includes("AbandonProcessGroup") &&
+        candidate.includes("PathState"),
+    );
+    expect(priorPlist).toBeDefined();
+
+    await mkdir(path.dirname(plan.service_file.path), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(plan.service_file.path, priorPlist!, { mode: 0o600 });
+
+    await expect(inspectServiceFile(plan, layout, options)).resolves.toEqual({
+      kind: "prior_managed",
+      content: priorPlist,
+    });
+
+    // Registered at same plist path -> routes to "direct" so installUserServiceInternal rewrites & reloads
+    const registeredDeps = dependencies({
+      inspectRegistration: vi.fn(async () => ({
+        kind: "managed" as const,
+        plistPath: plan.service_file!.path,
+        content: priorPlist!,
+      })),
+      inspectServiceFile,
+    });
+    const preparedRegistered = await prepareServiceInstall(
+      layout,
+      options,
+      registeredDeps,
+    );
+    expect(preparedRegistered.mode).toBe("direct");
+    expect(preparedRegistered.previous).toMatchObject({
+      kind: "managed",
+      plistPath: plan.service_file.path,
+    });
+    await applyPreparedServiceInstall(preparedRegistered, registeredDeps);
+    expect(registeredDeps.install).toHaveBeenCalledWith(layout, options);
+
+    // Unregistered (stopped) with prior plist on disk -> also routes to "direct"
+    const absentDeps = dependencies({
+      inspectRegistration: vi.fn(async () => ({ kind: "absent" as const })),
+      inspectServiceFile,
+    });
+    const preparedAbsent = await prepareServiceInstall(
+      layout,
+      options,
+      absentDeps,
+    );
+    expect(preparedAbsent.mode).toBe("direct");
+    expect(preparedAbsent.previous).toBeUndefined();
+
+    // User-edited plist still classified as unmanaged and rejected
+    await writeFile(
+      plan.service_file.path,
+      `${priorPlist!}\n<!-- custom user edit -->`,
+      { mode: 0o600 },
+    );
+    await expect(inspectServiceFile(plan, layout, options)).resolves.toEqual({
+      kind: "unmanaged",
+    });
+    await expect(
+      prepareServiceInstall(layout, options, registeredDeps),
+    ).rejects.toThrow("runtime_service_conflict_unmanaged_file");
   });
 
   it("kickstarts an already registered managed service at the same plist", async () => {

@@ -75,6 +75,227 @@ export interface LocalInstallReceipt extends LocalInstallPlan {
   created_version: boolean;
 }
 
+export interface StagedLocalVersion {
+  installRoot: string;
+  versionDirectory: string;
+  versionDirName: string;
+  version: string;
+  buildNumber: number | null;
+  createdVersion: boolean;
+}
+
+const SAFE_VERSION_DIR_NAME = /^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$/;
+
+/**
+ * Copy and verify a runtime distribution into `<installRoot>/versions/<id>`
+ * without moving `<installRoot>/current`. Used by the silent auto-updater so
+ * the detached swap helper performs the stop/flip/start transition safely.
+ */
+export async function stageLocalVersion(options: {
+  source: string;
+  installRoot: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  allowDowngrade?: boolean;
+  allowSameBuildReplace?: boolean;
+  requireProtocolCompatibility?: boolean;
+}): Promise<StagedLocalVersion> {
+  const plan = await planLocalInstall(options);
+  const installRoot = path.resolve(plan.install_root);
+  const versions = path.join(installRoot, "versions");
+  const versionDirectory = path.resolve(plan.version_directory);
+  if (
+    !sameFilePath(path.dirname(versionDirectory), versions, plan.platform)
+  ) {
+    throw new Error("install_plan_invalid");
+  }
+  const installRootExisted = await lstat(installRoot).catch(() => null);
+  const versionsExisted = await lstat(versions).catch(() => null);
+  if (
+    installRootExisted &&
+    (installRootExisted.isSymbolicLink() || !installRootExisted.isDirectory())
+  ) {
+    throw new Error("install_root_unsafe");
+  }
+  if (
+    versionsExisted &&
+    (versionsExisted.isSymbolicLink() || !versionsExisted.isDirectory())
+  ) {
+    throw new Error("install_root_unsafe");
+  }
+  await assertExistingDirectoryAncestrySafe(installRoot);
+  await mkdir(versions, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") {
+    try {
+      await ensurePrivateDirectory(installRoot, { verifyOwner: true });
+      await ensurePrivateDirectory(versions, { verifyOwner: true });
+    } catch {
+      throw new Error("install_root_unsafe");
+    }
+  } else {
+    if (!installRootExisted) await chmod(installRoot, 0o700);
+    if (!versionsExisted) await chmod(versions, 0o700);
+  }
+  await assertPrivateDirectory(installRoot);
+  await assertPrivateDirectory(versions);
+  await assertExistingDirectoryAncestrySafe(installRoot);
+
+  const stage = `${versionDirectory}.stage.${randomUUID()}`;
+  let createdVersion = false;
+  try {
+    await cp(plan.source, stage, {
+      recursive: true,
+      dereference: false,
+      verbatimSymlinks: true,
+      errorOnExist: true,
+      force: false,
+    });
+    await verifyDistribution(stage, plan.platform, plan.arch);
+    const existing = await lstat(versionDirectory).catch(() => null);
+    createdVersion = existing === null;
+    if (existing) {
+      if (!existing.isDirectory() || existing.isSymbolicLink()) {
+        throw new Error("installed_version_unsafe");
+      }
+      await verifySameTree(stage, versionDirectory);
+      await rmWithRetry(stage, { recursive: true, force: true });
+    } else {
+      await renameWithRetry(stage, versionDirectory);
+      if (process.platform === "win32") {
+        await ensurePrivateDirectory(versionDirectory);
+      }
+    }
+    return Object.freeze({
+      installRoot,
+      versionDirectory,
+      versionDirName: path.basename(versionDirectory),
+      version: plan.version,
+      buildNumber: plan.build_number,
+      createdVersion,
+    });
+  } catch (error) {
+    await rmWithRetry(stage, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
+    if (createdVersion) {
+      await rmWithRetry(versionDirectory, {
+        recursive: true,
+        force: true,
+      }).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Atomically move `<installRoot>/current` to `<installRoot>/versions/<targetDirName>`.
+ * Reuses the exact POSIX relative symlink rename and Windows junction swap
+ * strategy used by `applyLocalInstall`, and never deletes either version tree.
+ */
+export async function flipCurrentLinkAtomic(options: {
+  installRoot: string;
+  targetDirName: string;
+  platform?: NodeJS.Platform;
+  beforeSwap?: () => Promise<void>;
+}): Promise<{ previousTarget: string | null; previousDirName: string | null }> {
+  const platform = options.platform ?? process.platform;
+  if (!isPlatform(platform)) {
+    throw new Error("distribution_platform_unsupported");
+  }
+  if (!SAFE_VERSION_DIR_NAME.test(options.targetDirName)) {
+    throw new Error("install_target_invalid");
+  }
+  const installRoot = path.resolve(options.installRoot);
+  const versions = path.join(installRoot, "versions");
+  const targetDir = path.resolve(versions, options.targetDirName);
+  const currentLink = path.join(installRoot, "current");
+
+  if (
+    !sameFilePath(path.dirname(targetDir), versions, platform) ||
+    !isPathWithinRoot(versions, targetDir, platform)
+  ) {
+    throw new Error("install_target_invalid");
+  }
+  const rootInfo = await lstat(installRoot).catch(() => null);
+  const versionsInfo = await lstat(versions).catch(() => null);
+  const targetInfo = await lstat(targetDir).catch(() => null);
+  if (
+    !rootInfo?.isDirectory() ||
+    rootInfo.isSymbolicLink() ||
+    !versionsInfo?.isDirectory() ||
+    versionsInfo.isSymbolicLink()
+  ) {
+    throw new Error("install_root_unsafe");
+  }
+  if (!targetInfo?.isDirectory() || targetInfo.isSymbolicLink()) {
+    throw new Error("install_target_invalid");
+  }
+  await assertExistingDirectoryAncestrySafe(installRoot);
+  await assertPrivateDirectory(installRoot);
+  await assertPrivateDirectory(versions);
+
+  if (platform === "win32" || process.platform === "win32") {
+    await recoverOrphanedCurrentLink(installRoot, versions, currentLink, platform);
+  }
+  const current = await lstat(currentLink).catch(() => null);
+  let previousTarget: string | null = null;
+  let previousDirName: string | null = null;
+  if (current) {
+    if (!current.isSymbolicLink()) {
+      throw new Error("install_current_unmanaged");
+    }
+    previousTarget = normalizeReadlinkTarget(
+      await readlink(currentLink),
+      platform,
+    );
+    const resolvedPrevious = path.resolve(installRoot, previousTarget);
+    if (!isPathWithinRoot(versions, resolvedPrevious, platform)) {
+      throw new Error("install_current_unmanaged");
+    }
+    if (sameFilePath(path.dirname(resolvedPrevious), versions, platform)) {
+      previousDirName = path.basename(resolvedPrevious);
+    }
+  }
+
+  const temporaryLink = path.join(installRoot, `.current.${randomUUID()}`);
+  const backupLink = path.join(installRoot, `.current.old.${randomUUID()}`);
+  let movedOld = false;
+  try {
+    if (platform === "win32" || process.platform === "win32") {
+      await options.beforeSwap?.();
+      await symlink(
+        targetDir,
+        temporaryLink,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      if (current) {
+        await renameWithRetry(currentLink, backupLink);
+        movedOld = true;
+      }
+      try {
+        await renameWithRetry(temporaryLink, currentLink);
+      } catch (swapError) {
+        if (movedOld) {
+          await renameWithRetry(backupLink, currentLink).catch(() => undefined);
+          movedOld = false;
+        }
+        throw swapError;
+      }
+      if (movedOld) {
+        await removeJunctionOrSymlink(backupLink).catch(() => undefined);
+      }
+    } else {
+      await options.beforeSwap?.();
+      await symlink(path.relative(installRoot, targetDir), temporaryLink, "dir");
+      await renameWithRetry(temporaryLink, currentLink);
+    }
+    return { previousTarget, previousDirName };
+  } catch (error) {
+    await removeJunctionOrSymlink(temporaryLink).catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function planLocalInstall(options: {
   source: string;
   installRoot: string;
@@ -992,7 +1213,7 @@ function overlaps(left: string, right: string): boolean {
   return isPathWithinRoot(left, right) || isPathWithinRoot(right, left);
 }
 
-function versionDirectoryNameFor(manifest: DistributionManifest): string {
+export function versionDirectoryNameFor(manifest: DistributionManifest): string {
   return manifest.build_number === undefined
     ? `${manifest.version}-${manifest.platform}-${manifest.arch}`
     : `${manifest.version}-b${manifest.build_number}-${manifest.platform}-${manifest.arch}`;

@@ -17,6 +17,13 @@ export {
   writeCloudConfig,
 } from "./cloud-config.js";
 export {
+  type CloudTokenSource,
+  type CloudTokenSourceOptions,
+  createCloudTokenSource,
+  type KeychainCommandResult,
+  type KeychainCommandRunner,
+} from "./cloud-token-source.js";
+export {
   type CodebuddyPluginTarget,
   isPluginCacheBookkeeping,
 } from "./codebuddy-plugin.js";

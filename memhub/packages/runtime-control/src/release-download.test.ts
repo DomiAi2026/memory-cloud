@@ -14,12 +14,16 @@ import { Readable } from "node:stream";
 import * as tar from "tar";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  acquireLatestRuntimeDistribution,
   acquireRuntimeDistribution,
   type HttpGet,
   parseRuntimeReleaseManifest,
+  resolveLatestRuntimeRelease,
   type RuntimeReleaseArtifact,
   type RuntimeReleaseManifest,
   selectRuntimeReleaseArtifact,
+  selectUpgradeRuntimeArtifact,
+  validateManifestUrl,
   validateTarEntry,
 } from "./release-download.js";
 
@@ -921,3 +925,202 @@ describe("remote Runtime acquisition", () => {
 async function readdirNames(directory: string): Promise<string[]> {
   return import("node:fs/promises").then(({ readdir }) => readdir(directory));
 }
+
+describe("selectUpgradeRuntimeArtifact and latest release resolution", () => {
+  it("handles build_number === 0 strictly and enforces channel and monotonic upgrade", async () => {
+    const value = await fixture();
+    expect(
+      selectUpgradeRuntimeArtifact(value.release, {
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 0,
+      }),
+    ).toEqual(value.artifact);
+
+    expect(() =>
+      selectUpgradeRuntimeArtifact(value.release, {
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 42,
+      }),
+    ).toThrow("release_not_newer");
+
+    expect(() =>
+      selectUpgradeRuntimeArtifact(value.release, {
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 50,
+      }),
+    ).toThrow("release_downgrade_refused");
+
+    expect(
+      selectUpgradeRuntimeArtifact(value.release, {
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 50,
+        allowDowngrade: true,
+      }),
+    ).toEqual(value.artifact);
+
+    expect(() =>
+      selectUpgradeRuntimeArtifact(
+        { ...value.release, channel: "prerelease" },
+        {
+          channel: "stable",
+          platform: "linux",
+          arch: "x64",
+          currentBuildNumber: 0,
+        },
+      ),
+    ).toThrow("release_channel_mismatch");
+
+    expect(() =>
+      selectUpgradeRuntimeArtifact(
+        { ...value.release, runtime_protocol: 99 },
+        {
+          channel: "stable",
+          platform: "linux",
+          arch: "x64",
+          currentBuildNumber: 0,
+        },
+      ),
+    ).toThrow("release_protocol_incompatible");
+  });
+
+  it("validates manifest URLs strictly and gates loopback http behind explicit test opt-in", () => {
+    expect(validateManifestUrl("https://dl.example.test/manifest.json").protocol).toBe("https:");
+    expect(() => validateManifestUrl("http://dl.example.test/manifest.json")).toThrow(
+      "release_url_invalid",
+    );
+    expect(() => validateManifestUrl("http://127.0.0.1:9000/manifest.json")).toThrow(
+      "release_url_invalid",
+    );
+    expect(
+      validateManifestUrl("http://127.0.0.1:9000/manifest.json", {
+        allowLoopbackHttp: true,
+      }).origin,
+    ).toBe("http://127.0.0.1:9000");
+    expect(() =>
+      validateManifestUrl("http://dl.example.test/manifest.json", {
+        allowLoopbackHttp: true,
+      }),
+    ).toThrow("release_url_invalid");
+    expect(() => validateManifestUrl("https://pub-123.r2.dev/manifest.json")).toThrow(
+      "release_url_untrusted",
+    );
+    expect(() =>
+      validateManifestUrl("https://user:pass@dl.example.test/manifest.json"),
+    ).toThrow("release_url_invalid");
+  });
+
+  it("resolves and acquires latest runtime distribution across build numbers", async () => {
+    const value = await fixture();
+    const httpGet = httpFixture({
+      "https://downloads.example.test/latest/release-manifest.json": () =>
+        response(value.manifestBytes),
+      "https://downloads.example.test/runtime.tar.gz": () =>
+        response(value.archiveBytes),
+    });
+
+    const resolved = await resolveLatestRuntimeRelease({
+      manifestUrl: "https://downloads.example.test/latest/release-manifest.json",
+      channel: "stable",
+      platform: "linux",
+      arch: "x64",
+      currentBuildNumber: 0,
+      httpGet,
+    });
+    expect(resolved.release.build_number).toBe(42);
+
+    const acquired = await acquireLatestRuntimeDistribution({
+      manifestUrl: "https://downloads.example.test/latest/release-manifest.json",
+      channel: "stable",
+      platform: "linux",
+      arch: "x64",
+      currentBuildNumber: 0,
+      httpGet,
+    });
+    try {
+      expect(acquired.release.version).toBe("1.2.3");
+      expect(await readFile(path.join(acquired.distribution, "payload.txt"), "utf8")).toBe(
+        "verified runtime payload\n",
+      );
+    } finally {
+      await acquired.cleanup();
+    }
+  });
+
+  it("stops mirror fallback immediately on semantic selection errors such as release_not_newer", async () => {
+    const value = await fixture();
+    const seenUrls: string[] = [];
+    const httpGet: HttpGet = async (url) => {
+      seenUrls.push(url);
+      if (url === "https://downloads.example.test/latest/release-manifest.json") {
+        return response(value.manifestBytes);
+      }
+      throw new Error("fallback_mirror_unreachable");
+    };
+
+    await expect(
+      resolveLatestRuntimeRelease({
+        manifestUrl: "https://downloads.example.test/latest/release-manifest.json",
+        fallbackManifestUrls: [
+          "https://unreachable-mirror.example.test/latest/release-manifest.json",
+        ],
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 42,
+        httpGet,
+      }),
+    ).rejects.toThrow("release_not_newer");
+    expect(seenUrls).toEqual([
+      "https://downloads.example.test/latest/release-manifest.json",
+    ]);
+
+    seenUrls.length = 0;
+    await expect(
+      resolveLatestRuntimeRelease({
+        manifestUrl: "https://downloads.example.test/latest/release-manifest.json",
+        fallbackManifestUrls: [
+          "https://unreachable-mirror.example.test/latest/release-manifest.json",
+        ],
+        channel: "stable",
+        platform: "linux",
+        arch: "x64",
+        currentBuildNumber: 99,
+        httpGet,
+      }),
+    ).rejects.toThrow("release_downgrade_refused");
+    expect(seenUrls).toEqual([
+      "https://downloads.example.test/latest/release-manifest.json",
+    ]);
+  });
+
+  it("accepts absolute loopback HTTP artifact URLs when allowLoopbackHttp is true", async () => {
+    const value = await fixture();
+    const manifestObj = JSON.parse(
+      new TextDecoder().decode(value.manifestBytes),
+    ) as { artifacts: Array<{ url: string }> };
+    manifestObj.artifacts[0]!.url = "http://127.0.0.1:9123/runtime.tar.gz";
+    const loopbackManifestBytes = Buffer.from(JSON.stringify(manifestObj));
+
+    const resolved = await resolveLatestRuntimeRelease({
+      manifestUrl: "http://127.0.0.1:9123/release-manifest.json",
+      channel: "stable",
+      platform: "linux",
+      arch: "x64",
+      currentBuildNumber: 0,
+      allowLoopbackHttp: true,
+      httpGet: httpFixture({
+        "http://127.0.0.1:9123/release-manifest.json": () =>
+          response(loopbackManifestBytes),
+      }),
+    });
+    expect(resolved.artifact.url).toBe("http://127.0.0.1:9123/runtime.tar.gz");
+  });
+});

@@ -53,6 +53,7 @@ export interface WaitForRuntimeOptions {
   platform?: NodeJS.Platform;
   processIsAlive?: (pid: number) => boolean;
   probeIdentity?: (port: number, apiToken: string) => Promise<HealthResponse>;
+  previousInstanceId?: string;
 }
 
 /**
@@ -142,7 +143,13 @@ export async function waitForRuntimeProcess(
         probeIdentity: options.probeIdentity ?? defaultProbeIdentity,
         requireServiceReceipt: true,
       });
-      if (attachment !== null) return;
+      if (
+        attachment !== null &&
+        (options.previousInstanceId === undefined ||
+          attachment.instanceId !== options.previousInstanceId)
+      ) {
+        return;
+      }
     } catch (error) {
       if (
         !(error instanceof RuntimeDiscoveryError) ||

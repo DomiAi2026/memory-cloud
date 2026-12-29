@@ -27,12 +27,18 @@ FALLBACK_EXPLICIT=0
 TRUSTED_ORIGINS=""
 EXPLICIT_TRUST_HOST=""
 LAST_DL_ERR=""
+PREVIOUS_VERSION_DIR=""
+INSTALL_LOCK_HELD=""
+INSTALL_RECLAIM_LOCK_HELD=""
+manifest_version=""
+manifest_build=""
 
 CONNECT_TIMEOUT="${MEMCLOUD_CONNECT_TIMEOUT:-15}"
 LOW_SPEED_LIMIT="${MEMCLOUD_LOW_SPEED_LIMIT:-65536}"
 LOW_SPEED_TIME="${MEMCLOUD_LOW_SPEED_TIME:-20}"
 FINAL_STALL_TIME="${MEMCLOUD_FINAL_STALL_TIME:-30}"
 MAX_DOWNLOAD_TIME="${MEMCLOUD_MAX_TIME:-1800}"
+LOCK_WAIT_SEC="${MEMCLOUD_INSTALL_LOCK_TIMEOUT:-15}"
 
 resolve_lang() {
   if [ -n "${INSTALL_LANG:-}" ]; then
@@ -70,8 +76,32 @@ stop_spinner() {
   fi
 }
 
+release_install_lock() {
+  if [ -n "${INSTALL_RECLAIM_LOCK_HELD:-}" ]; then
+    rmdir "$INSTALL_RECLAIM_LOCK_HELD" 2>/dev/null || :
+    INSTALL_RECLAIM_LOCK_HELD=""
+  fi
+  if [ -n "${INSTALL_LOCK_HELD:-}" ]; then
+    _rl_dir="$INSTALL_LOCK_HELD"
+    INSTALL_LOCK_HELD=""
+    if [ -d "$_rl_dir" ] && [ ! -L "$_rl_dir" ]; then
+      if [ -f "$_rl_dir/owner.json" ] && [ ! -L "$_rl_dir/owner.json" ]; then
+        _rl_pid="$(json_top_level_field "$_rl_dir/owner.json" pid 2>/dev/null || :)"
+        if [ "$_rl_pid" = "$$" ]; then
+          rm -f "$_rl_dir/owner.json" 2>/dev/null || :
+          rmdir "$_rl_dir" 2>/dev/null || :
+        fi
+      elif [ ! -e "$_rl_dir/owner.json" ] && [ ! -L "$_rl_dir/owner.json" ]; then
+        # Interrupted between `mkdir` and `owner.json` creation; `rmdir` only removes empty dir.
+        rmdir "$_rl_dir" 2>/dev/null || :
+      fi
+    fi
+  fi
+}
+
 cleanup_installer() {
   stop_spinner
+  release_install_lock
   if [ -n "${workdir:-}" ]; then
     rm -rf "$workdir"
   fi
@@ -721,12 +751,282 @@ manifest_field() {
   ' "$1"
 }
 
+json_top_level_field() {
+  _jtf_file="$1"
+  _jtf_key="$2"
+  [ -f "$_jtf_file" ] || return 0
+  awk -v want_key="$_jtf_key" '
+    BEGIN {
+      depth = 0; in_str = 0; esc = 0; expect_val = 0; cur_key = ""; tok = ""; reading_str = 0
+      raw_val = ""; reading_num = 0
+    }
+    {
+      line = $0 "\n"
+      n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (in_str) {
+          if (esc) {
+            if (reading_str) tok = tok c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            in_str = 0
+            if (depth == 1 && expect_val == 0) {
+              cur_key = tok
+            } else if (depth == 1 && expect_val == 2) {
+              if (cur_key == want_key) {
+                print tok
+                exit 0
+              }
+              expect_val = 0
+              cur_key = ""
+            }
+            tok = ""
+            reading_str = 0
+          } else {
+            if (reading_str) tok = tok c
+          }
+          continue
+        }
+        if (reading_num) {
+          if (c ~ /[0-9A-Za-z._+-]/) {
+            raw_val = raw_val c
+            continue
+          } else {
+            reading_num = 0
+            if (depth == 1 && expect_val == 2 && cur_key == want_key) {
+              if (raw_val != "null") {
+                print raw_val
+              }
+              exit 0
+            }
+            expect_val = 0
+            cur_key = ""
+          }
+        }
+        if (c == "\"") {
+          in_str = 1
+          esc = 0
+          tok = ""
+          if (depth == 1 && (expect_val == 0 || expect_val == 2)) {
+            reading_str = 1
+          } else {
+            reading_str = 0
+          }
+        } else if (c == "{" || c == "[") {
+          if (depth == 1 && expect_val == 2) {
+            expect_val = 0
+            cur_key = ""
+          }
+          depth++
+        } else if (c == "}" || c == "]") {
+          depth--
+          if (depth == 1) {
+            expect_val = 0
+            cur_key = ""
+          }
+        } else if (depth == 1 && c == ":" && cur_key != "") {
+          expect_val = 2
+        } else if (depth == 1 && c == ",") {
+          expect_val = 0
+          cur_key = ""
+        } else if (depth == 1 && expect_val == 2 && c ~ /[0-9A-Za-z-]/) {
+          reading_num = 1
+          raw_val = c
+        }
+      }
+    }
+  ' "$_jtf_file"
+}
+
+sanitize_version_segment() {
+  _sv_raw="$1"
+  _sv_clean="$(printf '%s' "$_sv_raw" | tr -cd '0-9A-Za-z._-')"
+  case "$_sv_clean" in
+    [0-9A-Za-z]*) ;;
+    *) _sv_clean="0.0.0" ;;
+  esac
+  case "$_sv_clean" in
+    "."|".."|"") _sv_clean="0.0.0" ;;
+  esac
+  printf '%s' "$_sv_clean" | cut -c1-64
+}
+
+sanitize_platform_segment() {
+  case "${1:-}" in
+    darwin|linux) printf '%s' "$1" ;;
+    *) os_name ;;
+  esac
+}
+
+sanitize_arch_segment() {
+  case "${1:-}" in
+    arm64|x64) printf '%s' "$1" ;;
+    *) cpu_arch ;;
+  esac
+}
+
+sanitize_build_digits() {
+  _sb_raw="${1:-}"
+  case "$_sb_raw" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  if [ "${#_sb_raw}" -gt 10 ]; then
+    return 0
+  fi
+  printf '%s' "$_sb_raw"
+}
+
+make_safe_version_dir_name() {
+  _mvd_ver="$(sanitize_version_segment "${1:-0.0.0}")"
+  _mvd_build="$(sanitize_build_digits "${2:-}")"
+  _mvd_plat="$(sanitize_platform_segment "${3:-}")"
+  _mvd_arch="$(sanitize_arch_segment "${4:-}")"
+  if [ -n "$_mvd_build" ]; then
+    _mvd_suffix="-b${_mvd_build}-${_mvd_plat}-${_mvd_arch}"
+  else
+    _mvd_suffix="-${_mvd_plat}-${_mvd_arch}"
+  fi
+  # Keep final directory name <= 128 chars (leaving room for -legacy-<pid> if needed).
+  _mvd_max_ver=$((96 - ${#_mvd_suffix}))
+  [ "$_mvd_max_ver" -ge 1 ] || _mvd_max_ver=16
+  _mvd_ver="$(printf '%s' "$_mvd_ver" | cut -c1-"$_mvd_max_ver")"
+  case "$_mvd_ver" in
+    [0-9A-Za-z]*) ;;
+    *) _mvd_ver="0.0.0" ;;
+  esac
+  printf '%s%s' "$_mvd_ver" "$_mvd_suffix"
+}
+
+resolve_data_dir() {
+  if [ -n "${ONE_MEMORY_DATA_DIR:-}" ]; then
+    printf '%s' "$ONE_MEMORY_DATA_DIR"
+  elif [ -n "${MEMCLOUD_DATA_DIR:-}" ]; then
+    printf '%s' "$MEMCLOUD_DATA_DIR"
+  elif [ -d "$HOME/.memcloud-data" ]; then
+    printf '%s' "$HOME/.memcloud-data"
+  elif [ -d "$HOME/.one-memory" ]; then
+    printf '%s' "$HOME/.one-memory"
+  else
+    printf '%s' "$HOME/.memcloud-data"
+  fi
+}
+
+acquire_install_lock() {
+  _lock_data_dir="$(resolve_data_dir)"
+  [ -n "$_lock_data_dir" ] || return 0
+  mkdir -p "$_lock_data_dir" 2>/dev/null || die_i18n 12 "无法创建数据目录：%s" "Failed to create data directory: %s" "$_lock_data_dir"
+  chmod 700 "$_lock_data_dir" 2>/dev/null || :
+  _lock_dir="$_lock_data_dir/auto-update.lock"
+  _reclaim_dir="${_lock_dir}.reclaim.lock"
+  _waited=0
+  _max_wait="${LOCK_WAIT_SEC:-15}"
+  case "$_max_wait" in ''|*[!0-9]*) _max_wait=15 ;; esac
+
+  while :; do
+    if mkdir -m 700 "$_lock_dir" 2>/dev/null; then
+      # Record lock ownership immediately so EXIT/INT/TERM trap always cleans up.
+      INSTALL_LOCK_HELD="$_lock_dir"
+      _now_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '1970-01-01T00:00:00Z')"
+      _owner_tmp="$_lock_dir/.owner.$$"
+      if printf '{"pid":%s,"created_at":"%s"}\n' "$$" "$_now_iso" > "$_owner_tmp" 2>/dev/null; then
+        chmod 600 "$_owner_tmp" 2>/dev/null || :
+        mv -f "$_owner_tmp" "$_lock_dir/owner.json" 2>/dev/null || rm -f "$_owner_tmp" 2>/dev/null || :
+      else
+        rm -f "$_owner_tmp" 2>/dev/null || :
+      fi
+      return 0
+    fi
+
+    # Clear orphaned reclaim guard (>30s via node, or >1m portable find fallback when node is absent).
+    if [ -d "$_reclaim_dir" ] && [ ! -L "$_reclaim_dir" ]; then
+      _reclaim_age_ok="0"
+      if command -v node >/dev/null 2>&1; then
+        _reclaim_age_ok="$(node -e '
+          const fs = require("node:fs");
+          try { const s = fs.lstatSync(process.argv[1]); if (!s.isSymbolicLink() && s.isDirectory() && Date.now() - s.mtimeMs > 30000) process.exit(0); } catch {}
+          process.exit(1);
+        ' "$_reclaim_dir" 2>/dev/null && printf '1' || printf '0')"
+      elif [ -n "$(find "$_reclaim_dir" -maxdepth 0 -mmin +1 2>/dev/null || :)" ]; then
+        _reclaim_age_ok="1"
+      fi
+      if [ "$_reclaim_age_ok" = "1" ]; then
+        rmdir "$_reclaim_dir" 2>/dev/null || :
+      fi
+    fi
+
+    # Serialize stale-lock reclamation behind `${_lock_dir}.reclaim.lock` (matching upgrade-lock.ts).
+    if [ -d "$_lock_dir" ] && [ ! -L "$_lock_dir" ]; then
+      if mkdir -m 700 "$_reclaim_dir" 2>/dev/null; then
+        INSTALL_RECLAIM_LOCK_HELD="$_reclaim_dir"
+        _reclaimed=0
+        if [ -d "$_lock_dir" ] && [ ! -L "$_lock_dir" ]; then
+          if [ -f "$_lock_dir/owner.json" ] && [ ! -L "$_lock_dir/owner.json" ]; then
+            _owner_pid="$(json_top_level_field "$_lock_dir/owner.json" pid 2>/dev/null || :)"
+            case "$_owner_pid" in
+              ''|*[!0-9]*)
+                _corrupt_old="$(find "$_lock_dir/owner.json" -mmin +1 2>/dev/null || :)"
+                if [ -n "$_corrupt_old" ]; then
+                  _stale_dir="${_lock_dir}.stale.$$"
+                  if mv "$_lock_dir" "$_stale_dir" 2>/dev/null; then
+                    rm -rf "$_stale_dir" 2>/dev/null || :
+                    _reclaimed=1
+                  fi
+                fi
+                ;;
+              *)
+                if [ "$_owner_pid" -gt 1 ] && ! kill -0 "$_owner_pid" 2>/dev/null; then
+                  _stale_dir="${_lock_dir}.stale.$$"
+                  if mv "$_lock_dir" "$_stale_dir" 2>/dev/null; then
+                    rm -rf "$_stale_dir" 2>/dev/null || :
+                    _reclaimed=1
+                  fi
+                fi
+                ;;
+            esac
+          elif [ ! -e "$_lock_dir/owner.json" ] && [ ! -L "$_lock_dir/owner.json" ]; then
+            _empty_old="$(find "$_lock_dir" -maxdepth 0 -mmin +1 2>/dev/null || :)"
+            if [ -n "$_empty_old" ]; then
+              _stale_dir="${_lock_dir}.stale.$$"
+              if mv "$_lock_dir" "$_stale_dir" 2>/dev/null; then
+                rm -rf "$_stale_dir" 2>/dev/null || :
+                _reclaimed=1
+              fi
+            fi
+          fi
+        fi
+        rmdir "$_reclaim_dir" 2>/dev/null || :
+        INSTALL_RECLAIM_LOCK_HELD=""
+        if [ "$_reclaimed" -eq 1 ]; then
+          continue
+        fi
+      fi
+    fi
+
+    if [ "$_waited" -ge "$_max_wait" ]; then
+      die_i18n 12 \
+        "另一项连接器更新或安装任务正在进行中（锁目录：%s），请稍后重试" \
+        "Another connector update or install is already in progress (lock: %s); please retry later" \
+        "$_lock_dir"
+    fi
+    sleep 1 2>/dev/null || die_i18n 12 \
+      "另一项连接器更新或安装任务正在进行中（锁目录：%s），请稍后重试" \
+      "Another connector update or install is already in progress (lock: %s); please retry later" \
+      "$_lock_dir"
+    _waited=$((_waited + 1))
+  done
+}
+
 validate_manifest_file() {
   _vm_file="$1"
   _vm_plat="$2"
   _vm_arch="$3"
-  schema="$(sed -n 's/.*"schema_version"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$_vm_file" | head -1)"
+  schema="$(json_top_level_field "$_vm_file" schema_version)"
   [ "$schema" = "1" ] || return 7
+  manifest_version="$(json_top_level_field "$_vm_file" version)"
+  manifest_build="$(json_top_level_field "$_vm_file" build_number)"
   artifact_url="$(manifest_field "$_vm_file" url "$_vm_plat" "$_vm_arch")"
   artifact_sha="$(manifest_field "$_vm_file" sha256 "$_vm_plat" "$_vm_arch")"
   artifact_name="$(manifest_field "$_vm_file" filename "$_vm_plat" "$_vm_arch")"
@@ -767,8 +1067,18 @@ verify_artifact() {
 install_artifact() {
   artifact="$1"
   target="$2"
+  _ia_outer_ver="${3:-}"
+  _ia_outer_build="${4:-}"
+  _ia_plat="${5:-}"
+  _ia_arch="${6:-}"
+  PREVIOUS_VERSION_DIR=""
 
   mkdir -p "$target"
+  target=$(CDPATH= cd -- "$target" && pwd -L)
+  chmod 700 "$target" 2>/dev/null || :
+  mkdir -p "$target/versions"
+  chmod 700 "$target/versions" 2>/dev/null || :
+
   staging="$target/.staging.$$"
   rm -rf "$staging"
   mkdir -p "$staging"
@@ -776,7 +1086,10 @@ install_artifact() {
   _tar_rc=0
   tar -xzf "$artifact" -C "$staging" --strip-components=1 || _tar_rc=$?
   stop_spinner
-  [ "$_tar_rc" -eq 0 ] || die_i18n 10 "解包失败" "Failed to extract archive"
+  if [ "$_tar_rc" -ne 0 ]; then
+    rm -rf "$staging"
+    die_i18n 10 "解包失败" "Failed to extract archive"
+  fi
 
   _installed_cli=""
   if [ -x "$staging/bin/memcloud" ]; then
@@ -784,21 +1097,147 @@ install_artifact() {
   elif [ -x "$staging/bin/one-memory" ]; then
     _installed_cli="one-memory"
   else
+    rm -rf "$staging"
     die_i18n 10 \
       "制品里没有 bin/memcloud，不是有效的 runtime" \
       "Archive does not contain bin/memcloud; not a valid runtime"
   fi
 
-  backup="$target/.current.old.$$"
-  rm -rf "$backup"
-  if [ -e "$target/current" ] || [ -L "$target/current" ]; then
-    mv "$target/current" "$backup" || die_i18n 10 "替换旧版本目录失败" "Failed to stage previous runtime directory"
+  # Prefer payload manifest.json over outer release-manifest metadata.
+  _ia_ver=""
+  _ia_build=""
+  _ia_m_plat=""
+  _ia_m_arch=""
+  if [ -f "$staging/manifest.json" ] && [ ! -L "$staging/manifest.json" ]; then
+    _ia_ver="$(json_top_level_field "$staging/manifest.json" version)"
+    _ia_build="$(json_top_level_field "$staging/manifest.json" build_number)"
+    _ia_m_plat="$(json_top_level_field "$staging/manifest.json" platform)"
+    _ia_m_arch="$(json_top_level_field "$staging/manifest.json" arch)"
   fi
-  if ! mv "$staging" "$target/current"; then
-    [ ! -e "$backup" ] || mv "$backup" "$target/current" || :
-    die_i18n 10 "安装新版本目录失败" "Failed to activate new runtime directory"
+  [ -n "$_ia_ver" ] || _ia_ver="$_ia_outer_ver"
+  [ -n "$_ia_build" ] || _ia_build="$_ia_outer_build"
+  _ia_plat="$(sanitize_platform_segment "${_ia_plat:-$_ia_m_plat}")"
+  _ia_arch="$(sanitize_arch_segment "${_ia_arch:-$_ia_m_arch}")"
+  _ia_version_id="$(make_safe_version_dir_name "${_ia_ver:-0.0.0}" "$_ia_build" "$_ia_plat" "$_ia_arch")"
+  _ia_version_dir="$target/versions/$_ia_version_id"
+
+  # Inspect existing `current` before moving anything.
+  _migrated_legacy_dir=""
+  if [ -L "$target/current" ]; then
+    _prev_raw="$(readlink "$target/current" 2>/dev/null || :)"
+    _prev_cand=""
+    case "$_prev_raw" in
+      versions/*) _prev_cand="${_prev_raw#versions/}" ;;
+      "$target"/versions/*) _prev_cand="${_prev_raw#"$target"/versions/}" ;;
+    esac
+    case "$_prev_cand" in
+      ""|"."|".."|*/*) _prev_cand="" ;;
+    esac
+    if [ -n "$_prev_cand" ] && [ -d "$target/versions/$_prev_cand" ] && [ ! -L "$target/versions/$_prev_cand" ]; then
+      PREVIOUS_VERSION_DIR="$_prev_cand"
+    fi
+  elif [ -d "$target/current" ]; then
+    # Legacy flat `$target/current` directory: migrate into `$target/versions/<legacyId>`
+    # BEFORE swapping the relative symlink so `mv` cannot nest inside the directory.
+    _leg_ver=""
+    _leg_build=""
+    _leg_plat="$_ia_plat"
+    _leg_arch="$_ia_arch"
+    if [ -f "$target/current/manifest.json" ] && [ ! -L "$target/current/manifest.json" ]; then
+      _leg_ver="$(json_top_level_field "$target/current/manifest.json" version)"
+      _leg_build="$(json_top_level_field "$target/current/manifest.json" build_number)"
+      _leg_m_plat="$(json_top_level_field "$target/current/manifest.json" platform)"
+      _leg_m_arch="$(json_top_level_field "$target/current/manifest.json" arch)"
+      [ -z "$_leg_m_plat" ] || _leg_plat="$(sanitize_platform_segment "$_leg_m_plat")"
+      [ -z "$_leg_m_arch" ] || _leg_arch="$(sanitize_arch_segment "$_leg_m_arch")"
+    fi
+    if [ -n "$_leg_ver" ]; then
+      _leg_id="$(make_safe_version_dir_name "$_leg_ver" "$_leg_build" "$_leg_plat" "$_leg_arch")"
+    else
+      _leg_id="legacy-${_leg_plat}-${_leg_arch}-$$"
+    fi
+    if [ "$_leg_id" = "$_ia_version_id" ] || [ -e "$target/versions/$_leg_id" ] || [ -L "$target/versions/$_leg_id" ]; then
+      _leg_base="$(printf '%s' "$_leg_id" | cut -c1-96)"
+      _leg_try="${_leg_base}-legacy-$$"
+      _leg_n=1
+      while [ "$_leg_try" = "$_ia_version_id" ] || [ -e "$target/versions/$_leg_try" ] || [ -L "$target/versions/$_leg_try" ]; do
+        _leg_try="${_leg_base}-legacy-$$-${_leg_n}"
+        _leg_n=$((_leg_n + 1))
+      done
+      _leg_id="$_leg_try"
+    fi
+    if ! mv "$target/current" "$target/versions/$_leg_id"; then
+      rm -rf "$staging"
+      die_i18n 10 "迁移旧版本目录失败" "Failed to migrate previous runtime directory"
+    fi
+    _migrated_legacy_dir="$_leg_id"
+    PREVIOUS_VERSION_DIR="$_leg_id"
   fi
-  rm -rf "$backup"
+
+  # Move staged version into `$target/versions/<versionId>` (preserving any distinct previous version).
+  _same_backup=""
+  if [ -e "$_ia_version_dir" ] || [ -L "$_ia_version_dir" ]; then
+    _same_backup="$target/versions/.replaced.${_ia_version_id}.$$"
+    rm -rf "$_same_backup"
+    if ! mv "$_ia_version_dir" "$_same_backup"; then
+      rm -rf "$staging"
+      if [ -n "$_migrated_legacy_dir" ] && [ ! -e "$target/current" ] && [ -d "$target/versions/$_migrated_legacy_dir" ]; then
+        mv "$target/versions/$_migrated_legacy_dir" "$target/current" || :
+      fi
+      die_i18n 10 "替换同版本目录失败" "Failed to stage existing version directory"
+    fi
+    if [ "$PREVIOUS_VERSION_DIR" = "$_ia_version_id" ]; then
+      PREVIOUS_VERSION_DIR=""
+    fi
+  fi
+
+  if ! mv "$staging" "$_ia_version_dir"; then
+    rm -rf "$staging"
+    if [ -n "$_same_backup" ] && [ -e "$_same_backup" ] && [ ! -e "$_ia_version_dir" ]; then
+      mv "$_same_backup" "$_ia_version_dir" || :
+    fi
+    if [ -n "$_migrated_legacy_dir" ] && [ ! -e "$target/current" ] && [ -d "$target/versions/$_migrated_legacy_dir" ]; then
+      mv "$target/versions/$_migrated_legacy_dir" "$target/current" || :
+    fi
+    die_i18n 10 "安装新版本目录失败" "Failed to install new runtime version directory"
+  fi
+
+  # Atomically point `$target/current` via a relative symlink `versions/<versionId>`.
+  # Note: plain `mv -f tmp current` follows an existing directory symlink on BSD/GNU
+  # and nests `tmp` inside the old target! Use `mv -Tf` (Linux), `node renameSync`
+  # (macOS real bundle), or `ln -sfn` (POSIX fallback).
+  _tmp_link="$target/.current.tmp.$$"
+  rm -f "$_tmp_link"
+  if ! ln -s "versions/$_ia_version_id" "$_tmp_link"; then
+    rm -f "$_tmp_link"
+    if [ -n "$_migrated_legacy_dir" ] && [ ! -e "$target/current" ] && [ -d "$target/versions/$_migrated_legacy_dir" ]; then
+      mv "$target/versions/$_migrated_legacy_dir" "$target/current" || :
+    fi
+    die_i18n 10 "创建版本链接失败" "Failed to create current symlink"
+  fi
+  _swap_ok=0
+  if mv -Tf "$_tmp_link" "$target/current" 2>/dev/null; then
+    _swap_ok=1
+  elif [ -x "$_ia_version_dir/bin/node" ] && "$_ia_version_dir/bin/node" -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$_tmp_link" "$target/current" 2>/dev/null; then
+    _swap_ok=1
+  else
+    rm -f "$_tmp_link"
+    if ln -sfn "versions/$_ia_version_id" "$target/current"; then
+      _swap_ok=1
+    fi
+  fi
+  if [ "$_swap_ok" -ne 1 ]; then
+    rm -f "$_tmp_link"
+    if [ -n "$_migrated_legacy_dir" ] && [ ! -e "$target/current" ] && [ -d "$target/versions/$_migrated_legacy_dir" ]; then
+      mv "$target/versions/$_migrated_legacy_dir" "$target/current" || :
+    fi
+    die_i18n 10 "激活新版本目录失败" "Failed to activate new runtime directory"
+  fi
+
+  # Remove only a same-version overwrite backup; never delete a distinct previous version.
+  if [ -n "$_same_backup" ] && [ -e "$_same_backup" ]; then
+    rm -rf "$_same_backup" 2>/dev/null || :
+  fi
 
   mkdir -p "$target/bin"
   rm -f "$target/bin/one-memory"
@@ -1101,6 +1540,8 @@ main() {
     _use_name="${artifact_name:-memcloud-runtime-${platform}-${arch}.tar.gz}"
     _use_sha="$artifact_sha"
     _use_bytes="$artifact_bytes"
+    _use_ver="$manifest_version"
+    _use_build="$manifest_build"
     if [ "$_idx" -eq "$_active_idx" ]; then
       _dl_art_url="$(resolve_artifact_url "$artifact_url" "$_cand")"
     else
@@ -1128,6 +1569,8 @@ main() {
             _use_name="${artifact_name:-memcloud-runtime-${platform}-${arch}.tar.gz}"
             _use_sha="$artifact_sha"
             _use_bytes="$artifact_bytes"
+            _use_ver="$manifest_version"
+            _use_build="$manifest_build"
             _dest="$workdir/$_use_name"
             _prev_artifact_path="$_dest"
             _dl_art_url="$(resolve_artifact_url "$artifact_url" "$_cand")"
@@ -1156,6 +1599,8 @@ main() {
     stop_spinner
     if [ "$_verify_rc" -eq 0 ]; then
       artifact_name="$_use_name"
+      manifest_version="$_use_ver"
+      manifest_build="$_use_build"
       _artifact_ok=1
       break
     fi
@@ -1177,7 +1622,8 @@ main() {
   fi
 
   say_i18n "→ 解包到 %s" "→ Extracting to %s" "$INSTALL_DIR"
-  install_artifact "$workdir/$artifact_name" "$INSTALL_DIR"
+  acquire_install_lock
+  install_artifact "$workdir/$artifact_name" "$INSTALL_DIR" "$manifest_version" "$manifest_build" "$platform" "$arch"
   INSTALL_DIR=$(CDPATH= cd -- "$INSTALL_DIR" && pwd -L)
 
   COMMAND_READY=0
@@ -1189,6 +1635,13 @@ main() {
       say_i18n "  当前 PATH 没有可安全安装命令的位置；不会请求管理员权限。" \
         "  No safe writable directory found in PATH; skipping sudo."
       add_to_path "$INSTALL_DIR/bin"
+    fi
+  fi
+  if [ -x "$INSTALL_DIR/bin/$PRODUCT" ]; then
+    if [ -n "${PREVIOUS_VERSION_DIR:-}" ]; then
+      "$INSTALL_DIR/bin/$PRODUCT" auto-update record-install --install-root "$INSTALL_DIR" --previous-dir "$PREVIOUS_VERSION_DIR" >/dev/null 2>&1 || :
+    else
+      "$INSTALL_DIR/bin/$PRODUCT" auto-update record-install --install-root "$INSTALL_DIR" >/dev/null 2>&1 || :
     fi
   fi
   if [ -x "$INSTALL_DIR/bin/$PRODUCT" ]; then
@@ -1218,6 +1671,7 @@ main() {
     fi
     rm -f "$service_err"
   fi
+  release_install_lock
 
   say ""
   if [ "$CONNECT" -eq 0 ]; then

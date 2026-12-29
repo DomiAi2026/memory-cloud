@@ -25,6 +25,8 @@ $script:ManifestExplicitlyPassed = $PSBoundParameters.ContainsKey('ManifestUrl')
 $script:FallbackExplicitlyPassed = $PSBoundParameters.ContainsKey('FallbackManifestUrls')
 $script:TrustedOrigins = @{}
 $script:ExplicitTrustHosts = @{}
+$script:LastPreviousVersionDir = ''
+$script:InstallLockHeld = ''
 $isLibOnly = ($env:MEMCLOUD_INSTALL_LIB_ONLY -eq '1') -or ($env:MEMHUB_INSTALL_LIB_ONLY -eq '1')
 $psCmdVar = Get-Variable -Name 'PSCommandPath' -ErrorAction SilentlyContinue
 $script:RunningAsScriptFile = (-not $isLibOnly) -and ($null -ne $psCmdVar) -and (-not [string]::IsNullOrEmpty($psCmdVar.Value))
@@ -1140,15 +1142,17 @@ function Write-WindowsCliShims {
     'call "%~dp0..\current\bin\memcloud.cmd" %*'
   }
 
-  $shimLines = @(
-    '@echo off',
-    'setlocal',
-    'for %%I in ("%~dp0..") do set "ONE_MEMORY_INSTALL_ROOT=%%~fI"',
-    $invokeLine,
-    'exit /b %ERRORLEVEL%',
-    ''
-  )
-  $shimContent = [string]::Join("`r`n", $shimLines)
+  $shimLines = New-Object System.Collections.Generic.List[string]
+  $shimLines.Add('@echo off')
+  $shimLines.Add('setlocal')
+  if ($resolvedRoot -match '[^\x00-\x7F]') {
+    $shimLines.Add('chcp 65001 >nul')
+  }
+  $shimLines.Add('for %%I in ("%~dp0..") do set "ONE_MEMORY_INSTALL_ROOT=%%~fI"')
+  $shimLines.Add($invokeLine)
+  $shimLines.Add('exit /b %ERRORLEVEL%')
+  $shimLines.Add('')
+  $shimContent = [string]::Join("`r`n", $shimLines.ToArray())
   $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
   $shimPath = Join-Path $binDir "$($script:Product).cmd"
   [System.IO.File]::WriteAllText($shimPath, $shimContent, $utf8NoBom)
@@ -1178,15 +1182,217 @@ function Write-WindowsCliShims {
   return $binDir
 }
 
+function Resolve-DataDir {
+  if (-not [string]::IsNullOrWhiteSpace($env:ONE_MEMORY_DATA_DIR)) {
+    return [System.IO.Path]::GetFullPath($env:ONE_MEMORY_DATA_DIR.Trim())
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:MEMCLOUD_DATA_DIR)) {
+    return [System.IO.Path]::GetFullPath($env:MEMCLOUD_DATA_DIR.Trim())
+  }
+  $homeDir = $env:USERPROFILE
+  if ([string]::IsNullOrWhiteSpace($homeDir)) {
+    $homeDir = [Environment]::GetFolderPath('UserProfile')
+  }
+  $preferred = Join-Path $homeDir '.memcloud-data'
+  $legacy = Join-Path $homeDir '.one-memory'
+  if (Test-Path -LiteralPath $preferred) { return $preferred }
+  if (Test-Path -LiteralPath $legacy) { return $legacy }
+  return $preferred
+}
+
+function Acquire-InstallLock {
+  $dataDir = Resolve-DataDir
+  if ([string]::IsNullOrWhiteSpace($dataDir)) { return }
+  [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
+  Set-WindowsPrivateAcl -TargetPath $dataDir -IsDirectory
+  $lockDir = Join-Path $dataDir 'auto-update.lock'
+  $reclaimLock = "$lockDir.reclaim.lock"
+  $maxWait = Get-PositiveIntEnv -Name 'MEMCLOUD_INSTALL_LOCK_TIMEOUT' -Default 15
+  $waited = 0
+  $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+  while ($true) {
+    $created = $false
+    try {
+      New-Item -ItemType Directory -Path $lockDir -ErrorAction Stop | Out-Null
+      $created = $true
+    } catch {
+      $created = $false
+    }
+    if ($created) {
+      # Record ownership immediately so finally block releases even if interrupted.
+      $script:InstallLockHeld = $lockDir
+      try {
+        Set-WindowsPrivateAcl -TargetPath $lockDir -IsDirectory
+      } catch {
+        # Best-effort ACL tightening on lock dir
+      }
+      $ownerTmp = Join-Path $lockDir ".owner.$PID.tmp"
+      $ownerPath = Join-Path $lockDir 'owner.json'
+      $ownerPayload = (@{
+        pid = $PID
+        created_at = [DateTime]::UtcNow.ToString('o')
+      } | ConvertTo-Json -Compress) + "`n"
+      try {
+        [System.IO.File]::WriteAllText($ownerTmp, $ownerPayload, $utf8NoBom)
+        Set-WindowsPrivateAcl -TargetPath $ownerTmp
+        Move-Item -LiteralPath $ownerTmp -Destination $ownerPath -Force
+      } catch {
+        Remove-Item -LiteralPath $ownerTmp -Force -ErrorAction SilentlyContinue
+      }
+      return
+    }
+
+    # Serialize stale-PID lock reclamation behind $lockDir.reclaim.lock (matching upgrade-lock.ts).
+    $lockItem = Get-Item -LiteralPath $lockDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $lockItem -and $lockItem.PSIsContainer -and (($lockItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+      $reclaimAcquired = $false
+      try {
+        New-Item -ItemType Directory -Path $reclaimLock -ErrorAction Stop | Out-Null
+        $reclaimAcquired = $true
+      } catch {
+        $reclaimAcquired = $false
+      }
+      if ($reclaimAcquired) {
+        $reclaimed = $false
+        try {
+          $ownerPath = Join-Path $lockDir 'owner.json'
+          $ownerItem = Get-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
+          if ($null -ne $ownerItem -and -not $ownerItem.PSIsContainer -and (($ownerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+            $ownerDoc = (Get-Content -LiteralPath $ownerPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            $ownerPidVal = Get-ObjProp -Obj $ownerDoc -Name 'pid'
+            if ($null -ne $ownerPidVal -and "$ownerPidVal" -match '^\d+$') {
+              $ownerPid = [int]$ownerPidVal
+              if ($ownerPid -gt 1) {
+                $alive = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                if ($null -eq $alive) {
+                  $staleDir = "$lockDir.stale.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+                  [System.IO.Directory]::Move($lockDir, $staleDir)
+                  Remove-Item -LiteralPath $staleDir -Recurse -Force -ErrorAction SilentlyContinue
+                  $reclaimed = $true
+                }
+              }
+            }
+          }
+        } catch {
+          # Ignore parse/race errors and retry normally
+        } finally {
+          try {
+            [System.IO.Directory]::Delete($reclaimLock, $false)
+          } catch {
+            # Ignore reclaim guard cleanup errors
+          }
+        }
+        if ($reclaimed) { continue }
+      }
+    }
+
+    if ($waited -ge $maxWait) {
+      Die-I18n -Code 12 `
+        -Zh '\u53e6\u4e00\u9879\u8fde\u63a5\u5668\u66f4\u65b0\u6216\u5b89\u88c5\u4efb\u52a1\u6b63\u5728\u8fdb\u884c\u4e2d\uff08\u9501\u76ee\u5f55\uff1a{0}\uff09\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5' `
+        -En 'Another connector update or install is already in progress (lock: {0}); please retry later' `
+        -FormatArgs @($lockDir)
+    }
+    Start-Sleep -Seconds 1
+    $waited += 1
+  }
+}
+
+function Release-InstallLock {
+  if ([string]::IsNullOrWhiteSpace($script:InstallLockHeld)) { return }
+  $lockDir = $script:InstallLockHeld
+  $script:InstallLockHeld = ''
+  try {
+    $lockItem = Get-Item -LiteralPath $lockDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $lockItem -or -not $lockItem.PSIsContainer -or (($lockItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+      return
+    }
+    $ownerPath = Join-Path $lockDir 'owner.json'
+    $ownerItem = Get-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $ownerItem -and -not $ownerItem.PSIsContainer -and (($ownerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+      $ownerDoc = (Get-Content -LiteralPath $ownerPath -Raw -Encoding UTF8) | ConvertFrom-Json
+      $ownerPidVal = Get-ObjProp -Obj $ownerDoc -Name 'pid'
+      if ("$ownerPidVal" -eq "$PID") {
+        Remove-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
+        [System.IO.Directory]::Delete($lockDir, $false)
+      }
+    } elseif ($null -eq $ownerItem) {
+      # Only deletes when empty (e.g. interrupted before writing owner.json).
+      [System.IO.Directory]::Delete($lockDir, $false)
+    }
+  } catch {
+    # Best-effort lock release
+  }
+}
+
 function Remove-JunctionOrDirectory {
   param([Parameter(Mandatory = $true)][string]$PathToRemove)
-  if (-not (Test-Path -LiteralPath $PathToRemove)) { return }
-  $item = Get-Item -LiteralPath $PathToRemove -Force
+  # Use Get-Item -Force instead of Test-Path so dangling NTFS junctions in PS 5.1 are detected.
+  $item = Get-Item -LiteralPath $PathToRemove -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) { return }
   if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
     [System.IO.Directory]::Delete($PathToRemove, $false)
   } else {
     Remove-Item -LiteralPath $PathToRemove -Recurse -Force
   }
+}
+
+function Stop-ExistingInstalledService {
+  param([Parameter(Mandatory = $true)][string]$ResolvedRoot)
+  foreach ($existingName in @("$($script:Product).cmd", 'one-memory.cmd')) {
+    $existingCmd = Join-Path (Join-Path $ResolvedRoot 'bin') $existingName
+    if (Test-Path -LiteralPath $existingCmd -PathType Leaf) {
+      $prevPref = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $global:LASTEXITCODE = 0
+        & $existingCmd stop *> $null
+      } catch {
+        # Best-effort stop before switching current junction
+      } finally {
+        $ErrorActionPreference = $prevPref
+      }
+      break
+    }
+  }
+}
+
+function Get-CurrentVersionDirName {
+  param(
+    [Parameter(Mandatory = $true)][string]$ResolvedRoot,
+    [Parameter(Mandatory = $true)][string]$VersionsDir
+  )
+  $currentDir = Join-Path $ResolvedRoot 'current'
+  $curItem = Get-Item -LiteralPath $currentDir -Force -ErrorAction SilentlyContinue
+  if ($null -eq $curItem) { return '' }
+  try {
+    if (($curItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+      return ''
+    }
+    $rawTarget = $null
+    if ($curItem.PSObject.Properties['Target'] -and $curItem.Target) {
+      $rawTarget = @($curItem.Target)[0]
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$rawTarget)) { return '' }
+    # Strip both NT (\??\) and Win32 extended-length (\\?\) prefixes produced by Node/libuv junctions.
+    $cleanTarget = ([string]$rawTarget).Trim() -replace '^(\\\?\?\\|\\\\\?\\)', ''
+    if ([string]::IsNullOrWhiteSpace($cleanTarget)) { return '' }
+    if (-not [System.IO.Path]::IsPathRooted($cleanTarget)) {
+      $cleanTarget = Join-Path $ResolvedRoot $cleanTarget
+    }
+    $resolvedPrev = [System.IO.Path]::GetFullPath($cleanTarget).TrimEnd('\', '/')
+    $resolvedVersions = [System.IO.Path]::GetFullPath($VersionsDir).TrimEnd('\', '/')
+    $prevParent = [System.IO.Path]::GetDirectoryName($resolvedPrev)
+    if ($prevParent -and $prevParent.TrimEnd('\', '/').Equals($resolvedVersions, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $candName = [System.IO.Path]::GetFileName($resolvedPrev)
+      if ($candName -match '^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$') {
+        return $candName
+      }
+    }
+  } catch {
+    # Ignore unresolvable junction target
+  }
+  return ''
 }
 
 function Install-RuntimeZip {
@@ -1198,26 +1404,10 @@ function Install-RuntimeZip {
     [string]$Platform = 'win32',
     [string]$Arch = 'x64'
   )
+  $script:LastPreviousVersionDir = ''
   $resolvedRoot = [System.IO.Path]::GetFullPath($TargetRoot)
   [System.IO.Directory]::CreateDirectory($resolvedRoot) | Out-Null
   Set-WindowsPrivateAcl -TargetPath $resolvedRoot -IsDirectory
-
-  foreach ($existingName in @("$($script:Product).cmd", 'one-memory.cmd')) {
-    $existingCmd = Join-Path (Join-Path $resolvedRoot 'bin') $existingName
-    if (Test-Path -LiteralPath $existingCmd -PathType Leaf) {
-      $prevPref = $ErrorActionPreference
-      $ErrorActionPreference = 'Continue'
-      try {
-        $global:LASTEXITCODE = 0
-        & $existingCmd stop *> $null
-      } catch {
-        # Best-effort stop before upgrading
-      } finally {
-        $ErrorActionPreference = $prevPref
-      }
-      break
-    }
-  }
 
   $versionsDir = Join-Path $resolvedRoot 'versions'
   [System.IO.Directory]::CreateDirectory($versionsDir) | Out-Null
@@ -1228,6 +1418,8 @@ function Install-RuntimeZip {
     Remove-Item -LiteralPath $staging -Recurse -Force
   }
   try {
+    # Extract and verify the new artifact BEFORE stopping any existing service,
+    # so a corrupt archive or extraction failure never leaves the service dead.
     Expand-ZipSafely -ZipPath $ArtifactPath -DestinationDir $staging
     $payloadSource = $staging
     $directCmd = Join-Path $staging 'bin\memcloud.cmd'
@@ -1260,66 +1452,115 @@ function Install-RuntimeZip {
         # Fallback to release-manifest identity
       }
     }
-    $safeVer = if (-not [string]::IsNullOrWhiteSpace($distVer)) { ($distVer.Trim() -replace '[^0-9A-Za-z._+-]', '_') } else { '0.0.0' }
-    if ($safeVer -eq '' -or $safeVer -eq '.' -or $safeVer -eq '..') { $safeVer = '0.0.0' }
-    $versionId = if ($null -ne $distBuild -and "$distBuild" -match '^\d+$') {
+    $safeVer = if (-not [string]::IsNullOrWhiteSpace($distVer)) { ($distVer.Trim() -replace '[^0-9A-Za-z._-]', '_') } else { '0.0.0' }
+    if ($safeVer -eq '' -or $safeVer -eq '.' -or $safeVer -eq '..' -or -not ($safeVer -match '^[0-9A-Za-z]')) { $safeVer = '0.0.0' }
+    if ($safeVer.Length -gt 64) { $safeVer = $safeVer.Substring(0, 64) }
+    $versionId = if ($null -ne $distBuild -and "$distBuild" -match '^\d{1,10}$') {
       "$safeVer-b$distBuild-$Platform-$Arch"
     } else {
       "$safeVer-$Platform-$Arch"
     }
     $versionDir = Join-Path $versionsDir $versionId
+
+    # Record previous healthy version directory before touching `current`.
+    $previousDirName = Get-CurrentVersionDirName -ResolvedRoot $resolvedRoot -VersionsDir $versionsDir
+    $sameVersionOverwrite = $null -ne (Get-Item -LiteralPath $versionDir -Force -ErrorAction SilentlyContinue)
     $oldVersionDir = Join-Path $versionsDir (".old.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
     $movedOldVersion = $false
-    if (Test-Path -LiteralPath $versionDir) {
-      Move-Item -LiteralPath $versionDir -Destination $oldVersionDir -Force
-      $movedOldVersion = $true
-    }
-    try {
+
+    if (-not $sameVersionOverwrite) {
+      # Stage the verified new version directory while the existing service is still running.
       Move-Item -LiteralPath $payloadSource -Destination $versionDir -Force
-    } catch {
-      if ($movedOldVersion -and (Test-Path -LiteralPath $oldVersionDir) -and -not (Test-Path -LiteralPath $versionDir)) {
-        Move-Item -LiteralPath $oldVersionDir -Destination $versionDir -Force
+      Set-WindowsPrivateAcl -TargetPath $versionDir -IsDirectory
+      Stop-ExistingInstalledService -ResolvedRoot $resolvedRoot
+    } else {
+      # Same-version reinstall: stop the running service only after extraction & verification succeeded.
+      Stop-ExistingInstalledService -ResolvedRoot $resolvedRoot
+      $moveLocked = $false
+      try {
+        Move-Item -LiteralPath $versionDir -Destination $oldVersionDir -Force
+        $movedOldVersion = $true
+      } catch {
+        # An IDE or helper process holds an open handle inside $versionDir.
+        # Install into a fresh sibling directory under versions\ and leave the locked dir for deferred GC.
+        $moveLocked = $true
       }
-      throw
+      if ($moveLocked) {
+        $basePrefix = if ($versionId.Length -gt 110) { $versionId.Substring(0, 110) } else { $versionId }
+        $siblingSuffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $versionId = "$basePrefix-r$siblingSuffix"
+        $versionDir = Join-Path $versionsDir $versionId
+        Move-Item -LiteralPath $payloadSource -Destination $versionDir -Force
+        Set-WindowsPrivateAcl -TargetPath $versionDir -IsDirectory
+      } else {
+        try {
+          Move-Item -LiteralPath $payloadSource -Destination $versionDir -Force
+        } catch {
+          if ($movedOldVersion -and (Test-Path -LiteralPath $oldVersionDir) -and -not (Test-Path -LiteralPath $versionDir)) {
+            Move-Item -LiteralPath $oldVersionDir -Destination $versionDir -Force
+          }
+          throw
+        }
+        Set-WindowsPrivateAcl -TargetPath $versionDir -IsDirectory
+        if ($previousDirName.Equals($versionId, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $previousDirName = ''
+        }
+      }
     }
-    Set-WindowsPrivateAcl -TargetPath $versionDir -IsDirectory
 
     $currentDir = Join-Path $resolvedRoot 'current'
     $tempJunction = Join-Path $resolvedRoot (".current.tmp.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
     $backupCurrent = Join-Path $resolvedRoot (".current.old.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
-    if (Test-Path -LiteralPath $tempJunction) {
-      Remove-JunctionOrDirectory -PathToRemove $tempJunction
-    }
-    if (Test-Path -LiteralPath $backupCurrent) {
-      Remove-JunctionOrDirectory -PathToRemove $backupCurrent
-    }
+    Remove-JunctionOrDirectory -PathToRemove $tempJunction
+    Remove-JunctionOrDirectory -PathToRemove $backupCurrent
     New-Item -ItemType Junction -Path $tempJunction -Target $versionDir | Out-Null
 
     $movedCurrent = $false
-    if (Test-Path -LiteralPath $currentDir) {
-      [System.IO.Directory]::Move($currentDir, $backupCurrent)
-      $movedCurrent = $true
+    $migratedLegacyDir = ''
+    $existingCurItem = Get-Item -LiteralPath $currentDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingCurItem) {
+      if (($existingCurItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        [System.IO.Directory]::Move($currentDir, $backupCurrent)
+        $movedCurrent = $true
+      } else {
+        # Legacy flat `current` directory: preserve inside `versions/` rather than deleting.
+        $legacyId = "legacy-$Platform-$Arch-$PID"
+        $legacyDest = Join-Path $versionsDir $legacyId
+        if ($null -ne (Get-Item -LiteralPath $legacyDest -Force -ErrorAction SilentlyContinue)) {
+          $legacyId = "legacy-$Platform-$Arch-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+          $legacyDest = Join-Path $versionsDir $legacyId
+        }
+        [System.IO.Directory]::Move($currentDir, $legacyDest)
+        $migratedLegacyDir = $legacyDest
+        $previousDirName = $legacyId
+      }
     }
     try {
       [System.IO.Directory]::Move($tempJunction, $currentDir)
     } catch {
-      if ($movedCurrent -and (Test-Path -LiteralPath $backupCurrent) -and -not (Test-Path -LiteralPath $currentDir)) {
+      $curAfterErr = Get-Item -LiteralPath $currentDir -Force -ErrorAction SilentlyContinue
+      if ($movedCurrent -and ($null -ne (Get-Item -LiteralPath $backupCurrent -Force -ErrorAction SilentlyContinue)) -and ($null -eq $curAfterErr)) {
         [System.IO.Directory]::Move($backupCurrent, $currentDir)
+      } elseif (-not [string]::IsNullOrEmpty($migratedLegacyDir) -and (Test-Path -LiteralPath $migratedLegacyDir) -and ($null -eq $curAfterErr)) {
+        [System.IO.Directory]::Move($migratedLegacyDir, $currentDir)
       }
-      if (Test-Path -LiteralPath $tempJunction) {
-        Remove-JunctionOrDirectory -PathToRemove $tempJunction
-      }
+      Remove-JunctionOrDirectory -PathToRemove $tempJunction
       throw
     }
-    if ($movedCurrent -and (Test-Path -LiteralPath $backupCurrent)) {
+    if ($movedCurrent) {
       try {
+        # Remove only the old junction reparse point; preserve the previous version directory in `versions/`.
         Remove-JunctionOrDirectory -PathToRemove $backupCurrent
       } catch {
-        # Best-effort cleanup
+        # Best-effort junction cleanup
       }
     }
     if ($movedOldVersion -and (Test-Path -LiteralPath $oldVersionDir)) {
+      # Best-effort cleanup only for same-version overwrite; locked dirs are left for deferred GC.
       Remove-Item -LiteralPath $oldVersionDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($previousDirName) -and -not $previousDirName.Equals($versionId, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $script:LastPreviousVersionDir = $previousDirName
     }
   } finally {
     if (Test-Path -LiteralPath $staging) {
@@ -1639,6 +1880,7 @@ function Invoke-Main {
     }
 
     Write-I18n -Zh '-> \u89e3\u5305\u5230 {0}' -En '-> Extracting to {0}' -FormatArgs @($installDir)
+    Acquire-InstallLock
     Show-StepProgress -Zh '\u6b63\u5728\u89e3\u538b\u5b89\u88c5\u6587\u4ef6...' -En 'Extracting files...'
     try {
       $binDir = Install-RuntimeZip -ArtifactPath $artifactPath -TargetRoot $installDir -ManifestVersion $manifestVer -ManifestBuildNumber $manifestBuild -Platform $platform -Arch $arch
@@ -1651,6 +1893,23 @@ function Invoke-Main {
     if (-not $NoModifyPath) {
       Write-I18n -Zh '-> \u914d\u7f6e\u7528\u6237 PATH' -En '-> Configuring user PATH'
       Add-ToUserPath -BinDir $binDir
+    }
+
+    if (Test-Path -LiteralPath $cmdPath -PathType Leaf) {
+      $prevRecPref = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $global:LASTEXITCODE = 0
+        if (-not [string]::IsNullOrWhiteSpace($script:LastPreviousVersionDir)) {
+          & $cmdPath auto-update record-install --install-root $resolvedInstallDir --previous-dir $script:LastPreviousVersionDir *> $null
+        } else {
+          & $cmdPath auto-update record-install --install-root $resolvedInstallDir *> $null
+        }
+      } catch {
+        # Best-effort post-install auto-update state update and version report
+      } finally {
+        $ErrorActionPreference = $prevRecPref
+      }
     }
 
     if (Test-Path -LiteralPath $cmdPath -PathType Leaf) {
@@ -1688,6 +1947,7 @@ function Invoke-Main {
         $ErrorActionPreference = $prevPref
       }
     }
+    Release-InstallLock
 
     $hasValidCloudUrl = (-not [string]::IsNullOrWhiteSpace($CloudUrl)) -and (-not ($CloudUrl -like '__MEMCLOUD_*'))
     $connectExample = if ($hasValidCloudUrl) {
@@ -1747,6 +2007,7 @@ function Invoke-Main {
     }
   } finally {
     Complete-StepProgress
+    Release-InstallLock
     if (Test-Path -LiteralPath $workdir) {
       Remove-Item -LiteralPath $workdir -Recurse -Force -ErrorAction SilentlyContinue
     }

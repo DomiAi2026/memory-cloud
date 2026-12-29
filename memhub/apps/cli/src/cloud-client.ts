@@ -34,6 +34,137 @@ function isLoopbackHostname(hostname: string): boolean {
   );
 }
 
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export const DEFAULT_MAX_FETCH_RESPONSE_BYTES = 1 * 1024 * 1024;
+
+function assertSafeFetchRequestUrl(
+  rawUrl: string,
+  allowLoopbackHttp: boolean,
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("cloud_url_invalid");
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+    throw new Error("cloud_url_invalid");
+  }
+  if (parsed.protocol === "https:") return parsed;
+  if (
+    parsed.protocol === "http:" &&
+    allowLoopbackHttp &&
+    isLoopbackHostname(parsed.hostname)
+  ) {
+    return parsed;
+  }
+  throw new Error("cloud_url_insecure");
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  const rawLength = response.headers.get("content-length")?.trim();
+  if (rawLength && /^\d+$/.test(rawLength)) {
+    const declared = Number(rawLength);
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error("response_too_large");
+    }
+  }
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error("response_too_large");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  }
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength > maxBytes) {
+    throw new Error("response_too_large");
+  }
+  return new TextDecoder("utf-8").decode(buffer);
+}
+
+export function createFetchHttpRequest(
+  fetchImpl: typeof fetch = fetch,
+  options: {
+    allowLoopbackHttp?: boolean;
+    maxResponseBytes?: number;
+  } = {},
+): (request: {
+  method: "GET" | "PUT";
+  url: string;
+  headers: Record<string, string>;
+  body?: unknown;
+  timeoutMs: number;
+}) => Promise<{
+  status: number;
+  headers: Record<string, string | undefined>;
+  data: unknown;
+}> {
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
+  const maxResponseBytes =
+    options.maxResponseBytes ?? DEFAULT_MAX_FETCH_RESPONSE_BYTES;
+  return async (request) => {
+    const safeUrl = assertSafeFetchRequestUrl(request.url, allowLoopbackHttp);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), request.timeoutMs);
+    try {
+      const response = await fetchImpl(safeUrl.href, {
+        method: request.method,
+        headers: request.headers,
+        ...(request.body === undefined
+          ? {}
+          : { body: JSON.stringify(request.body) }),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      const headers: Record<string, string | undefined> = {};
+      response.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      let data: unknown = null;
+      if (response.status !== 204) {
+        const text = await readBoundedResponseText(response, maxResponseBytes);
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = text;
+          }
+        }
+      }
+      return { status: response.status, headers, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 export function normalizeBaseUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, "");
   let parsed: URL;

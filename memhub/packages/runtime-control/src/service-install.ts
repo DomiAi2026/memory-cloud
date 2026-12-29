@@ -10,7 +10,9 @@ import {
   open,
   readFile,
   realpath,
+  rm,
   unlink,
+  writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -24,10 +26,12 @@ import {
   syncDirectorySafe,
 } from "./fs-security.js";
 import { stopRuntimeProcess } from "./runtime-launcher.js";
+import { readSdkMigrationBlock } from "./sdk-migration-log.js";
 import {
   disableRuntimeService,
   enableRuntimeService,
   readRuntimeServiceOwner,
+  runtimeServiceEnabled,
   runtimeServiceEnableMarkerPath,
 } from "./service-ownership.js";
 import type {
@@ -40,6 +44,10 @@ import {
   priorSystemdDeclarations,
   windowsServiceLauncher,
 } from "./service-plan.js";
+import {
+  isUpgradeLockHeld,
+  type UpgradeLockOptions,
+} from "./upgrade-lock.js";
 
 export type ServiceCommandRunner = (
   command: readonly string[],
@@ -78,6 +86,172 @@ interface ServiceOptions {
   inspectWindowsTaskRunning?: (taskPath: string) => Promise<boolean>;
   stopRuntime?: typeof stopRuntimeProcess;
   platform?: NodeJS.Platform;
+  environment?: NodeJS.ProcessEnv;
+}
+
+export const SWAP_RECOVERY_INTENT_FILE = "swap-recovery-intent.json";
+
+export interface SwapRecoveryIntent {
+  schema_version: 1;
+  created_at: string;
+  service_was_enabled: boolean;
+  target_dir_name?: string;
+  previous_dir_name?: string | null;
+}
+
+export function swapRecoveryIntentPath(dataDir: string): string {
+  return path.join(dataDir, SWAP_RECOVERY_INTENT_FILE);
+}
+
+export async function writeSwapRecoveryIntent(
+  dataDir: string,
+  intent: SwapRecoveryIntent,
+): Promise<void> {
+  await ensurePrivateDirectory(dataDir);
+  const target = swapRecoveryIntentPath(dataDir);
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const payload: SwapRecoveryIntent = {
+    schema_version: 1,
+    created_at: intent.created_at,
+    service_was_enabled: intent.service_was_enabled === true,
+    ...(intent.target_dir_name === undefined
+      ? {}
+      : { target_dir_name: intent.target_dir_name }),
+    ...(intent.previous_dir_name === undefined
+      ? {}
+      : { previous_dir_name: intent.previous_dir_name }),
+  };
+  try {
+    await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    await ensurePrivateFile(temporary);
+    await renameWithRetry(temporary, target);
+    await ensurePrivateFile(target);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function readSwapRecoveryIntent(
+  dataDir: string,
+): Promise<SwapRecoveryIntent | null> {
+  const target = swapRecoveryIntentPath(dataDir);
+  const info = await statIfPresent(target);
+  if (info === null) return null;
+  try {
+    await assertPrivateNode(target, {
+      expectedType: "file",
+      expectedMode: 0o600,
+      verifyWindowsAcl: process.platform === "win32",
+    });
+  } catch {
+    throw new Error("swap_recovery_intent_unsafe");
+  }
+  const handle = await open(target, POSIX_READ_FLAGS).catch(() => null);
+  if (handle === null) return null;
+  let raw: string;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > 16 * 1024) return null;
+    raw = await handle.readFile("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<SwapRecoveryIntent>;
+    if (
+      parsed.schema_version !== 1 ||
+      typeof parsed.created_at !== "string" ||
+      typeof parsed.service_was_enabled !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      schema_version: 1,
+      created_at: parsed.created_at,
+      service_was_enabled: parsed.service_was_enabled,
+      ...(typeof parsed.target_dir_name === "string"
+        ? { target_dir_name: parsed.target_dir_name }
+        : {}),
+      ...(typeof parsed.previous_dir_name === "string" ||
+      parsed.previous_dir_name === null
+        ? { previous_dir_name: parsed.previous_dir_name }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearSwapRecoveryIntent(dataDir: string): Promise<void> {
+  await rm(swapRecoveryIntentPath(dataDir), { force: true }).catch(
+    () => undefined,
+  );
+}
+
+/**
+ * Best-effort crash-recovery consumer for `swap-recovery-intent.json`.
+ * If an interrupted swap left the service enable marker cleared while no live
+ * process holds `auto-update.lock` (and the home is not frozen by an unfinished
+ * SDK migration), re-enables the service marker and removes the recovery intent
+ * so the service is never left permanently disabled.
+ */
+export async function recoverInterruptedSwapIfNeeded(
+  dataDir: string,
+  options: { lockOptions?: UpgradeLockOptions } = {},
+): Promise<boolean> {
+  const intent = await readSwapRecoveryIntent(dataDir).catch(() => null);
+  if (intent === null) return false;
+  const lockHeld = await isUpgradeLockHeld(dataDir, options.lockOptions).catch(
+    () => true,
+  );
+  if (lockHeld) return false;
+  if (intent.service_was_enabled) {
+    const block = await readSdkMigrationBlock(dataDir).catch(() => null);
+    if (block?.frozen !== undefined) {
+      return false;
+    }
+    await enableRuntimeService(dataDir);
+  }
+  await clearSwapRecoveryIntent(dataDir);
+  return true;
+}
+
+function acceptedServiceDeclarations(
+  layout: RuntimeInstallLayout,
+  plan: RuntimeServicePlan,
+  options: ServiceOptions,
+): string[] {
+  if (plan.service_file === null) return [];
+  const environment = options.environment ?? process.env;
+  const shapes: string[] = [plan.service_file.content];
+  if (layout.platform === "darwin") {
+    shapes.push(...priorLaunchAgentDeclarations(layout, environment));
+    const withoutProxyPlan = planUserService(layout, {
+      ...options,
+      environment: {},
+    });
+    if (withoutProxyPlan.service_file !== null) {
+      shapes.push(withoutProxyPlan.service_file.content);
+    }
+  } else if (layout.platform === "linux") {
+    shapes.push(
+      ...priorSystemdDeclarations(layout, options.xdgConfigHome, environment),
+    );
+    const withoutProxyPlan = planUserService(layout, {
+      ...options,
+      environment: {},
+    });
+    if (withoutProxyPlan.service_file !== null) {
+      shapes.push(withoutProxyPlan.service_file.content);
+    }
+  }
+  return [...new Set(shapes)];
 }
 
 let cachedWindowsUserSid: Promise<string | undefined> | null = null;
@@ -208,7 +382,11 @@ export async function installUserServiceInternal(
       try {
         await verifyFile(target, content, existing, 1, layout.platform);
       } catch (currentError) {
-        const legacy = priorSystemdDeclarations(layout, options.xdgConfigHome);
+        const legacy = priorSystemdDeclarations(
+          layout,
+          options.xdgConfigHome,
+          options.environment,
+        );
         try {
           await verifyFileOneOf(target, legacy, existing, 1, layout.platform);
         } catch {
@@ -324,7 +502,10 @@ export async function installUserServiceInternal(
       try {
         await verifyFile(target, content, existing, 1, layout.platform);
       } catch (currentError) {
-        const legacy = priorLaunchAgentDeclarations(layout);
+        const legacy = priorLaunchAgentDeclarations(
+        layout,
+        options.environment,
+      );
         try {
           await verifyFileOneOf(target, legacy, existing, 1, layout.platform);
         } catch {
@@ -368,7 +549,10 @@ export async function installUserServiceInternal(
       // A managed registration may still hold an earlier shipped declaration
       // (e.g. the LaunchAgent before stdout/stderr redirects existed). Migrate
       // it exactly; anything else is a user edit and must fail closed.
-      const legacy = priorLaunchAgentDeclarations(layout);
+      const legacy = priorLaunchAgentDeclarations(
+        layout,
+        options.environment,
+      );
       try {
         await verifyFileOneOf(target, legacy, existing, 1, layout.platform);
       } catch {
@@ -659,7 +843,8 @@ export async function uninstallUserService(
   }
   const parent = path.dirname(target);
   const directory = await assertSafeParent(parent);
-  await verifyFile(target, plan.service_file.content, info, 1, layout.platform);
+  const accepted = acceptedServiceDeclarations(layout, plan, options);
+  await verifyFileOneOf(target, accepted, info, 1, layout.platform);
   const run = options.runCommand ?? runServiceCommand;
   const marker = runtimeServiceEnableMarkerPath(layout.dataDir);
   const markerExisted = await statIfPresent(marker);
@@ -676,13 +861,7 @@ export async function uninstallUserService(
     }
     for (const command of plan.commands.uninstall) {
       await assertSafeParent(parent, directory);
-      await verifyFile(
-        target,
-        plan.service_file.content,
-        info,
-        1,
-        layout.platform,
-      );
+      await verifyFileOneOf(target, accepted, info, 1, layout.platform);
       // `launchctl bootout` fails with exit 5 for a label that is not currently
       // loaded (e.g. the user disabled the service, or it was already stopped and
       // booted out; verified on macOS 15.1). That is "already stopped", not a
@@ -697,13 +876,7 @@ export async function uninstallUserService(
         options.inspectWindowsState,
       );
       await assertSafeParent(parent, directory);
-      await verifyFile(
-        target,
-        plan.service_file.content,
-        info,
-        1,
-        layout.platform,
-      );
+      await verifyFileOneOf(target, accepted, info, 1, layout.platform);
     }
   } catch (error) {
     if (markerExisted !== null) {
@@ -717,6 +890,186 @@ export async function uninstallUserService(
   }
   await syncDirectory(parent, directory);
   return "removed";
+}
+
+export async function stopUserService(
+  layout: RuntimeInstallLayout,
+  options: ServiceOptions & {
+    disableMarker?: boolean;
+    recordRecoveryIntent?: boolean;
+    targetDirName?: string;
+    previousDirName?: string | null;
+  } = {},
+): Promise<{ plan: RuntimeServicePlan; wasEnabled: boolean }> {
+  const userId = await resolveServicePlanUserId(layout, options);
+  const plan = planUserService(layout, { ...options, userId });
+  if (plan.status !== "ready" || plan.service_file === null) {
+    throw new Error(plan.blocked_reason ?? "runtime_service_plan_blocked");
+  }
+  if (layout.platform !== (options.platform ?? process.platform)) {
+    throw new Error("runtime_service_platform_mismatch");
+  }
+  const info = await statIfPresent(plan.service_file.path);
+  if (!info?.isFile() || info.isSymbolicLink()) {
+    throw new Error("runtime_service_not_installed");
+  }
+  const parent = path.dirname(plan.service_file.path);
+  const directory = await assertSafeParent(parent);
+  const accepted = acceptedServiceDeclarations(layout, plan, options);
+  await verifyFileOneOf(
+    plan.service_file.path,
+    accepted,
+    info,
+    1,
+    layout.platform,
+  );
+  const wasEnabled = await runtimeServiceEnabled(layout.dataDir);
+  if (options.disableMarker === true && wasEnabled) {
+    if (options.recordRecoveryIntent !== false) {
+      await writeSwapRecoveryIntent(layout.dataDir, {
+        schema_version: 1,
+        created_at: new Date().toISOString(),
+        service_was_enabled: true,
+        ...(options.targetDirName === undefined
+          ? {}
+          : { target_dir_name: options.targetDirName }),
+        ...(options.previousDirName === undefined
+          ? {}
+          : { previous_dir_name: options.previousDirName }),
+      });
+    }
+    await disableRuntimeService(layout.dataDir);
+  }
+  const run = options.runCommand ?? runServiceCommand;
+  if (layout.platform === "win32") {
+    await stopWindowsTaskRuntime(
+      layout,
+      plan,
+      run,
+      options.stopRuntime,
+      options.inspectWindowsTaskRunning,
+    );
+    return { plan, wasEnabled };
+  }
+  for (const command of plan.commands.stop) {
+    await assertSafeParent(parent, directory);
+    await verifyFileOneOf(
+      plan.service_file.path,
+      accepted,
+      info,
+      1,
+      layout.platform,
+    );
+    try {
+      await run(command);
+    } catch (error) {
+      let stopped = false;
+      if (layout.platform === "darwin") {
+        const domain = plan.commands.install[0]?.[2];
+        if (domain) {
+          const probe = await runServiceProbe([
+            "launchctl",
+            "print",
+            `${domain}/${plan.service_id}`,
+          ]).catch(() => null);
+          stopped = probe?.code === 113;
+        }
+      } else if (layout.platform === "linux") {
+        const inspectLinux =
+          options.inspectLinuxState ?? inspectLinuxServiceState;
+        const state = await inspectLinux(plan.service_id).catch(() => null);
+        if (state?.code === 0) {
+          const props = Object.fromEntries(
+            state.stdout
+              .split(/\r?\n/)
+              .map((line) => line.split("=", 2))
+              .filter((entry) => entry.length === 2),
+          );
+          const load = props.LoadState?.toLowerCase();
+          const active = props.ActiveState?.toLowerCase();
+          stopped =
+            load === "not-found" || ["inactive", "failed"].includes(active ?? "");
+        }
+      }
+      if (!stopped) throw error;
+    }
+    await assertSafeParent(parent, directory);
+    await verifyFileOneOf(
+      plan.service_file.path,
+      accepted,
+      info,
+      1,
+      layout.platform,
+    );
+  }
+  await (options.stopRuntime ?? stopRuntimeProcess)({
+    dataDir: layout.dataDir,
+    platform: layout.platform,
+    timeoutMs: 10_000,
+  }).catch(() => undefined);
+  return { plan, wasEnabled };
+}
+
+export async function startUserService(
+  layout: RuntimeInstallLayout,
+  options: ServiceOptions & {
+    enableMarker?: boolean;
+    clearRecoveryIntent?: boolean;
+  } = {},
+): Promise<RuntimeServicePlan> {
+  const userId = await resolveServicePlanUserId(layout, options);
+  const plan = planUserService(layout, { ...options, userId });
+  if (plan.status !== "ready" || plan.service_file === null) {
+    throw new Error(plan.blocked_reason ?? "runtime_service_plan_blocked");
+  }
+  if (layout.platform !== (options.platform ?? process.platform)) {
+    throw new Error("runtime_service_platform_mismatch");
+  }
+  const info = await statIfPresent(plan.service_file.path);
+  if (!info?.isFile() || info.isSymbolicLink()) {
+    throw new Error("runtime_service_not_installed");
+  }
+  const parent = path.dirname(plan.service_file.path);
+  const directory = await assertSafeParent(parent);
+  const accepted = acceptedServiceDeclarations(layout, plan, options);
+  await verifyFileOneOf(
+    plan.service_file.path,
+    accepted,
+    info,
+    1,
+    layout.platform,
+  );
+  if (layout.platform === "win32") {
+    const launcher = windowsServiceLauncher(layout);
+    await writeSupportFile(launcher.path, launcher.content, parent, directory);
+  }
+  if (options.enableMarker !== false) {
+    await enableRuntimeService(layout.dataDir);
+  }
+  const run = options.runCommand ?? runServiceCommand;
+  for (const command of plan.commands.start) {
+    await assertSafeParent(parent, directory);
+    await verifyFileOneOf(
+      plan.service_file.path,
+      accepted,
+      info,
+      1,
+      layout.platform,
+    );
+    await runCheckedCommand(run, command);
+    await assertSafeParent(parent, directory);
+    await verifyFileOneOf(
+      plan.service_file.path,
+      accepted,
+      info,
+      1,
+      layout.platform,
+    );
+  }
+  if (options.clearRecoveryIntent === true) {
+    await clearSwapRecoveryIntent(layout.dataDir);
+  }
+  return plan;
 }
 
 export async function restartUserService(
@@ -737,9 +1090,10 @@ export async function restartUserService(
   }
   const parent = path.dirname(plan.service_file.path);
   const directory = await assertSafeParent(parent);
-  await verifyFile(
+  const accepted = acceptedServiceDeclarations(layout, plan, options);
+  await verifyFileOneOf(
     plan.service_file.path,
-    plan.service_file.content,
+    accepted,
     info,
     1,
     layout.platform,
@@ -757,18 +1111,18 @@ export async function restartUserService(
     );
     for (const command of plan.commands.start) {
       await assertSafeParent(parent, directory);
-      await verifyFile(
+      await verifyFileOneOf(
         plan.service_file.path,
-        plan.service_file.content,
+        accepted,
         info,
         1,
         layout.platform,
       );
       await runCheckedCommand(run, command);
       await assertSafeParent(parent, directory);
-      await verifyFile(
+      await verifyFileOneOf(
         plan.service_file.path,
-        plan.service_file.content,
+        accepted,
         info,
         1,
         layout.platform,
@@ -778,18 +1132,18 @@ export async function restartUserService(
   }
   for (const command of plan.commands.restart) {
     await assertSafeParent(parent, directory);
-    await verifyFile(
+    await verifyFileOneOf(
       plan.service_file.path,
-      plan.service_file.content,
+      accepted,
       info,
       1,
       layout.platform,
     );
     await runCheckedCommand(run, command);
     await assertSafeParent(parent, directory);
-    await verifyFile(
+    await verifyFileOneOf(
       plan.service_file.path,
-      plan.service_file.content,
+      accepted,
       info,
       1,
       layout.platform,
@@ -1705,10 +2059,18 @@ async function stopWindowsTaskRuntime(
     platform: "win32",
     timeoutMs: 5_000,
   }).catch(() => undefined);
+  const inspectTaskRunning =
+    inspectRunning ?? defaultInspectWindowsTaskRunning;
+  const stillRunning = await inspectTaskRunning(plan.service_id).catch(
+    () => false,
+  );
+  if (!stillRunning) {
+    return;
+  }
   for (const command of plan.commands.stop) {
     await runAllowedToFail(run, command);
   }
-  await waitForWindowsTaskStopped(plan.service_id, inspectRunning);
+  await waitForWindowsTaskStopped(plan.service_id, inspectTaskRunning);
 }
 
 async function runServiceCommand(command: readonly string[]): Promise<void> {

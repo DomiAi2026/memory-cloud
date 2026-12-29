@@ -621,6 +621,24 @@ export const COMMANDS: readonly CommandDescriptor[] = [
     exit_codes: [EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_PLAN_BLOCKED],
   },
   {
+    name: "auto-update",
+    summary:
+      "管理连接器后台自动更新开关，或查看当前连接器版本与自动更新状态；关闭后后台不再自动下载或切换新版本，手动升级不受影响。",
+    usage:
+      "memcloud auto-update status [--install-root <path>] [--data-dir <path>] [--json]\n" +
+      "            memcloud auto-update on [--install-root <path>] [--data-dir <path>] [--json]\n" +
+      "            memcloud auto-update off [--install-root <path>] [--data-dir <path>] [--json]",
+    options: [
+      {
+        flag: "--install-root <path>",
+        summary: "受管安装根目录；默认自动识别。",
+      },
+      DATA_DIR_OPTION,
+      JSON_OPTION,
+    ],
+    exit_codes: USAGE_EXITS,
+  },
+  {
     name: "delete-data",
     summary:
       "删除 Memory Cloud 数据目录（记忆、来源、配置），不可逆。这是唯一会删除数据的命令；uninstall 不会。需要 Runtime 已停止；不加参数时只预览要删除的目录；删除需要 --yes 并用 --confirm 再写一遍同一个目录。",

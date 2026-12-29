@@ -7,6 +7,8 @@ import {
   enableRuntimeService,
   installUserService,
   planUserService,
+  priorLaunchAgentDeclarations,
+  priorSystemdDeclarations,
   type RuntimeInstallLayout,
   type RuntimeServicePlan,
   restartUserService,
@@ -19,6 +21,7 @@ type ServiceOptions = {
   uid?: number;
   xdgConfigHome?: string;
   localAppData?: string;
+  environment?: NodeJS.ProcessEnv;
   /** Injected OS-service command runner. `uninstallUserService` treats any
    * non-zero exit as `runtime_service_command_failed`; callers that already
    * booted the label out (e.g. `memcloud stop`) pass a tolerant runner so the
@@ -40,6 +43,7 @@ type Registration =
 type ServiceFile =
   | { kind: "absent" }
   | { kind: "managed"; content: string }
+  | { kind: "prior_managed"; content: string }
   | { kind: "unmanaged" };
 
 export type CommandResult = {
@@ -53,7 +57,11 @@ export interface ServiceLifecycleDependencies {
     plan: RuntimeServicePlan,
     options: ServiceOptions,
   ) => Promise<Registration>;
-  inspectServiceFile: (plan: RuntimeServicePlan) => Promise<ServiceFile>;
+  inspectServiceFile: (
+    plan: RuntimeServicePlan,
+    layout?: RuntimeInstallLayout,
+    options?: ServiceOptions,
+  ) => Promise<ServiceFile>;
   install: typeof installUserService;
   restart: typeof restartUserService;
   uninstall: typeof uninstallUserService;
@@ -124,7 +132,7 @@ export async function prepareServiceInstall(
 
   const [registration, target] = await Promise.all([
     dependencies.inspectRegistration(plan, options),
-    dependencies.inspectServiceFile(plan),
+    dependencies.inspectServiceFile(plan, layout, options),
   ]);
   if (registration.kind === "unmanaged") {
     throw new Error("runtime_service_conflict_unmanaged_label");
@@ -146,6 +154,16 @@ export async function prepareServiceInstall(
   if (
     await dependencies.sameFile(registration.plistPath, plan.service_file.path)
   ) {
+    if (target.kind === "prior_managed") {
+      return {
+        layout,
+        options,
+        plan,
+        mode: "direct",
+        previous: registration,
+        previouslyEnabled,
+      };
+    }
     if (target.kind !== "managed") {
       throw new Error("runtime_service_conflict_unmanaged_file");
     }
@@ -290,6 +308,9 @@ export async function rollbackPreparedServiceInstall(
     await dependencies.uninstall(layout, options);
     await rollbackFilesAndOwner();
     await restoreServiceEnableState(prepared, dependencies);
+    if (prepared.previous !== undefined) {
+      await dependencies.install(layout, options);
+    }
     return;
   }
 
@@ -366,8 +387,10 @@ export async function uninstallServicePreservingData(
   return dependencies.uninstall(layout, options);
 }
 
-async function inspectServiceFile(
+export async function inspectServiceFile(
   plan: RuntimeServicePlan,
+  layout?: RuntimeInstallLayout,
+  options?: ServiceOptions,
 ): Promise<ServiceFile> {
   if (plan.service_file === null) return { kind: "unmanaged" };
   try {
@@ -381,9 +404,34 @@ async function inspectServiceFile(
       return { kind: "unmanaged" };
     }
     const content = await readFile(plan.service_file.path, "utf8");
-    return content === plan.service_file.content
-      ? { kind: "managed", content }
-      : { kind: "unmanaged" };
+    if (content === plan.service_file.content) {
+      return { kind: "managed", content };
+    }
+    if (layout !== undefined) {
+      const environment = options?.environment ?? process.env;
+      const acceptedPrior = new Set<string>(
+        layout.platform === "darwin"
+          ? priorLaunchAgentDeclarations(layout, environment)
+          : layout.platform === "linux"
+            ? priorSystemdDeclarations(
+                layout,
+                options?.xdgConfigHome,
+                environment,
+              )
+            : [],
+      );
+      const withoutProxy = planUserService(layout, {
+        ...options,
+        environment: {},
+      });
+      if (withoutProxy.service_file !== null) {
+        acceptedPrior.add(withoutProxy.service_file.content);
+      }
+      if (acceptedPrior.has(content)) {
+        return { kind: "prior_managed", content };
+      }
+    }
+    return { kind: "unmanaged" };
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT"
       ? { kind: "absent" }

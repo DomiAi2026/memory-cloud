@@ -10,11 +10,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  type SimpleHttpRequest,
+  type reportConnectorStatusOnce,
+} from "@one-memory/runtime-control";
+import {
   CloudHttpError,
   createCloudClient,
   probeDeviceMe,
   revokeDeviceToken,
 } from "./cloud-client.js";
+import { reportCurrentConnectorStatusBestEffort } from "./auto-update-command.js";
 import {
   type CredentialStore,
   CredentialStoreUnavailable,
@@ -111,6 +116,8 @@ export interface LoginCommandOptions {
   verify?: boolean;
   store?: CredentialStore;
   fetchImpl?: typeof fetch;
+  httpRequest?: SimpleHttpRequest;
+  reportConnectorStatus?: typeof reportConnectorStatusOnce;
   openBrowser?: (url: string) => void;
   out?: (line: string) => void;
   err?: (line: string) => void;
@@ -415,12 +422,26 @@ export async function runLoginCommand(
       return 1;
     }
     // 同时将云端地址写入 cloud-config.json，供 mcp.ts 在无环境变量时使用
-    persistCloudConfig(baseUrl, options.environment ?? process.env);
+    const loginEnv = options.environment ?? process.env;
+    persistCloudConfig(baseUrl, loginEnv);
     await notifyCoreCloudSessionChanged(
       "login",
-      options.environment ?? process.env,
+      loginEnv,
       options.fetchImpl,
     );
+    await reportCurrentConnectorStatusBestEffort({
+      dataDir: defaultDataDir(loginEnv),
+      environment: loginEnv,
+      executable: process.argv[1],
+      cloudBaseUrl: baseUrl,
+      token: result.deviceToken,
+      ...(options.httpRequest
+        ? { httpRequest: options.httpRequest }
+        : { fetchImpl: options.fetchImpl ?? fetch }),
+      ...(options.reportConnectorStatus
+        ? { reportConnectorStatus: options.reportConnectorStatus }
+        : {}),
+    });
     if (options.json) {
       out(
         JSON.stringify({

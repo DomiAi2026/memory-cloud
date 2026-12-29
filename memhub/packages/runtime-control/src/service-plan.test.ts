@@ -7,6 +7,7 @@ import {
   isIsolatedHourlyInstall,
   planUserService,
   priorLaunchAgentDeclarations,
+  priorSystemdDeclarations,
   runtimeInstallLayout,
   stableRuntimeInstallRoot,
 } from "./service-plan.js";
@@ -123,6 +124,14 @@ describe("user service plans", () => {
     expect(content).not.toContain(
       "<key>ProcessType</key><string>Background</string>",
     );
+    expect(content).toContain("<key>AbandonProcessGroup</key>\n  <true/>");
+    const prior = priorLaunchAgentDeclarations(layout);
+    const withoutAbandon = (content ?? "").replace(
+      "<key>AbandonProcessGroup</key>\n  <true/>\n",
+      "",
+    );
+    expect(withoutAbandon).not.toContain("AbandonProcessGroup");
+    expect(prior).toContain(withoutAbandon);
   });
 
   it("scopes an isolated install root to its own label so it cannot collide", () => {
@@ -228,6 +237,14 @@ describe("user service plans", () => {
     expect(plan.service_file?.path).toBe(
       "/home/example/.config/systemd/user/memcloud.service",
     );
+    expect(plan.service_file?.content).toContain("KillMode=process\n");
+    const priorUnits = priorSystemdDeclarations(layout);
+    const withoutKillMode = (plan.service_file?.content ?? "").replace(
+      "KillMode=process\n",
+      "",
+    );
+    expect(withoutKillMode).not.toContain("KillMode=process");
+    expect(priorUnits).toContain(withoutKillMode);
     expect(plan.service_file?.content).toContain("UMask=0077");
     expect(plan.service_file?.content).toContain(
       'ExecStart="/home/example/.local/share/one memory/current/bin/node"',

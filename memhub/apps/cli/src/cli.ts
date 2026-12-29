@@ -1,6 +1,19 @@
 import { spawn } from "node:child_process";
 import {
+  isLoopbackHttpOptIn,
+  normalizeSafeInstallRoot,
+  parseAutoUpdateArgs,
+  readConnectorUpdateStatus,
+  recordPostInstallStateBestEffort,
+  reportCurrentConnectorStatusBestEffort,
+  resolveConnectorCloudAuth,
+  resolveConnectorCloudBaseUrl,
+  resolveLocalConnectorBuildInfo,
+  runAutoUpdateCommand,
+} from "./auto-update-command.js";
+import {
   fetchDeviceEntitlements,
+  isLoopbackUrl,
   type DeviceEntitlements,
 } from "./cloud-client.js";
 import { resolveCredentialForRead } from "./cloud-credential.js";
@@ -40,7 +53,7 @@ import {
 } from "./cloud-login-command.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, readFile } from "node:fs/promises";
+import { access, lstat, readFile, readlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -50,6 +63,7 @@ import {
 } from "@one-memory/contracts";
 import {
   type AcquiredRuntimeDistribution,
+  acquireLatestRuntimeDistribution,
   acquireRuntimeDistribution,
   applyLocalInstall,
   applyLocalUninstall,
@@ -60,10 +74,13 @@ import {
   discoverRuntimeAttachment,
   ensureRuntimeProcess,
   exportDiagnosticZip,
+  fetchConnectorUpdatePolicy,
+  flipCurrentLinkAtomic,
   hourlyIsolationFromEnvironment,
   inspectBackgroundHealth,
   inspectRuntimeStatus,
   installCliLink,
+  normalizeReadlinkTarget,
   planCliLink,
   planLocalInstall,
   planLocalUninstall,
@@ -74,9 +91,12 @@ import {
   RuntimeDiscoveryError,
   readInstalledRuntimeSource,
   readSdkMigrationBlock,
+  recoverInterruptedSwapIfNeeded,
   removeRuntimeServiceOwner,
+  reportConnectorStatusOnce,
   resolveDefaultDataDir,
   resolveHomeDirectory,
+  resolveLatestRuntimeRelease,
   resolveRuntimeCliConfig,
   resolveRuntimeRelease,
   restartUserService,
@@ -85,11 +105,14 @@ import {
   runRuntimeCli,
   runSdkMigration,
   runtimeInstallLayout,
+  type SimpleHttpRequest,
   sameFilePath,
   type SdkMigrationResult,
   type SdkMigrationSource,
   sdkMigrationLogPath,
   stopRuntimeProcess,
+  validateManifestUrl,
+  withUpgradeLock,
 } from "@one-memory/runtime-control";
 import axios from "axios";
 
@@ -406,6 +429,11 @@ export interface RunControls {
   openBrowser?: (url: string) => Promise<boolean>;
   resolveRuntimeRelease?: typeof resolveRuntimeRelease;
   acquireRuntimeDistribution?: typeof acquireRuntimeDistribution;
+  resolveLatestRuntimeRelease?: typeof resolveLatestRuntimeRelease;
+  acquireLatestRuntimeDistribution?: typeof acquireLatestRuntimeDistribution;
+  fetchConnectorUpdatePolicy?: typeof fetchConnectorUpdatePolicy;
+  reportConnectorStatusOnce?: typeof reportConnectorStatusOnce;
+  connectorHttpRequest?: SimpleHttpRequest;
   /** Drive `backup restore`: start a non-owning maintenance Core, call the
    * restore endpoint, stop it. Injectable so tests never spawn a process. */
   runMaintenanceRestore?: (options: {
@@ -439,10 +467,57 @@ const DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS = [
   "https://www.memcloud.app/releases/latest/release-manifest.json",
 ] as const;
 
+function nonEmptyEnv(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function selectReleaseManifestTemplate(
+  environment: NodeJS.ProcessEnv,
+  options?: {
+    useDefaultUpgradeManifest?: boolean;
+    embeddedTemplate?: string;
+  },
+): string | undefined {
+  const envTemplate = nonEmptyEnv(
+    environment.MEMHUB_RELEASE_MANIFEST_URL_TEMPLATE,
+  );
+  if (options?.useDefaultUpgradeManifest === true) {
+    // Production release builds bake a version-pinned embedded template for
+    // `memcloud install`; `memcloud upgrade` must skip that baked template so
+    // it reaches dynamic cloud update-policy discovery and `/releases/latest/`.
+    return envTemplate;
+  }
+  const baked =
+    options?.embeddedTemplate !== undefined
+      ? nonEmptyEnv(options.embeddedTemplate)
+      : nonEmptyEnv(embeddedReleaseManifestTemplate);
+  return envTemplate ?? baked;
+}
+
+function extractPreviousDirName(
+  installRoot: string,
+  previousCurrentTarget: string | null,
+  platform: NodeJS.Platform,
+): string | null {
+  if (!previousCurrentTarget) return null;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  return p.basename(
+    p.resolve(
+      installRoot,
+      normalizeReadlinkTarget(previousCurrentTarget, platform),
+    ),
+  );
+}
+
 async function selectInstallSource(
   parsed: ReturnType<typeof parseInstallOptions> & object,
   environment: NodeJS.ProcessEnv,
-  options?: { useDefaultUpgradeManifest?: boolean },
+  options?: {
+    useDefaultUpgradeManifest?: boolean;
+    controls?: RunControls;
+    dataDir?: string;
+  },
 ): Promise<InstallSourceSelection> {
   if (
     parsed.sourceExplicit ||
@@ -450,53 +525,161 @@ async function selectInstallSource(
   ) {
     return { kind: "local", source: parsed.source };
   }
-  if (await regularFile(path.join(parsed.source, "manifest.json"))) {
+  if (
+    options?.useDefaultUpgradeManifest !== true &&
+    (await regularFile(path.join(parsed.source, "manifest.json")))
+  ) {
     return { kind: "local", source: parsed.source };
   }
-  if (CLI_VERSION === "development") {
+  if (
+    options?.useDefaultUpgradeManifest !== true &&
+    CLI_VERSION === "development"
+  ) {
     throw new Error("release_version_unavailable");
   }
   const explicitManifestUrl =
-    parsed.releaseManifestUrl ??
-    environment.MEMCLOUD_RELEASE_MANIFEST_URL?.trim() ??
-    environment.MEMHUB_RELEASE_MANIFEST_URL?.trim();
-  const template =
-    environment.MEMHUB_RELEASE_MANIFEST_URL_TEMPLATE?.trim() ||
-    embeddedReleaseManifestTemplate;
-  const usingDefaultUpgradeManifest =
-    !explicitManifestUrl &&
-    !template &&
-    options?.useDefaultUpgradeManifest === true;
-  const manifestUrl =
-    explicitManifestUrl ??
-    (template
-      ? template.replaceAll("{version}", RUNTIME_RELEASE_VERSION)
-      : usingDefaultUpgradeManifest
-        ? DEFAULT_UPGRADE_RELEASE_MANIFEST_URL
-        : undefined);
-  if (!manifestUrl) {
-    throw new Error("release_manifest_url_unavailable");
-  }
+    nonEmptyEnv(parsed.releaseManifestUrl) ??
+    nonEmptyEnv(environment.MEMCLOUD_RELEASE_MANIFEST_URL) ??
+    nonEmptyEnv(environment.MEMHUB_RELEASE_MANIFEST_URL);
+  const template = selectReleaseManifestTemplate(environment, {
+    useDefaultUpgradeManifest: options?.useDefaultUpgradeManifest,
+  });
   const envFallbackManifestUrls = parseFallbackManifestUrls(
     environment.MEMCLOUD_RELEASE_FALLBACK_MANIFEST_URLS ??
       environment.MEMHUB_RELEASE_FALLBACK_MANIFEST_URLS,
   );
-  const fallbackManifestUrls = parsed.releaseManifestUrl
-    ? undefined
-    : envFallbackManifestUrls ??
-      (usingDefaultUpgradeManifest
-        ? DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS
-        : undefined);
   const allowedHosts = parseAllowedReleaseHosts(
     environment.MEMHUB_RELEASE_ALLOWED_HOSTS,
   );
-  return {
-    kind: "remote",
-    manifestUrl,
-    channel: parsed.releaseChannel,
-    ...(fallbackManifestUrls ? { fallbackManifestUrls } : {}),
-    ...(allowedHosts ? { allowedHosts } : {}),
-  };
+
+  if (explicitManifestUrl) {
+    const fallbackManifestUrls = parsed.releaseManifestUrl
+      ? undefined
+      : envFallbackManifestUrls;
+    return {
+      kind: "remote",
+      manifestUrl: explicitManifestUrl,
+      channel: parsed.releaseChannel,
+      ...(fallbackManifestUrls ? { fallbackManifestUrls } : {}),
+      ...(allowedHosts ? { allowedHosts } : {}),
+    };
+  }
+
+  if (template) {
+    return {
+      kind: "remote",
+      manifestUrl: template.replaceAll("{version}", RUNTIME_RELEASE_VERSION),
+      channel: parsed.releaseChannel,
+      ...(envFallbackManifestUrls
+        ? { fallbackManifestUrls: envFallbackManifestUrls }
+        : {}),
+      ...(allowedHosts ? { allowedHosts } : {}),
+    };
+  }
+
+  if (options?.useDefaultUpgradeManifest === true) {
+    const allowLoopbackRelease = isLoopbackHttpOptIn(environment);
+    const upgradeDataDir =
+      options.dataDir ??
+      parsed.dataDir ??
+      resolveDefaultDataDir(parsed.home, environment);
+    const auth = resolveConnectorCloudAuth({
+      dataDir: upgradeDataDir,
+      environment,
+      platform: options.controls?.platform ?? process.platform,
+    });
+    if (auth) {
+      const fetchPolicyFn =
+        options.controls?.fetchConnectorUpdatePolicy ??
+        fetchConnectorUpdatePolicy;
+      const policyResult = await fetchPolicyFn({
+        cloudBaseUrl: auth.baseUrl,
+        token: auth.token,
+        timeoutMs: 5_000,
+        allowLoopbackHttp: isLoopbackUrl(auth.baseUrl),
+        ...(options.controls?.connectorHttpRequest
+          ? { httpRequest: options.controls.connectorHttpRequest }
+          : {}),
+      }).catch(() => null);
+      if (policyResult?.kind === "ok") {
+        // Intentionally ignore `policyResult.policy.auto_update_enabled === false`:
+        // the emergency background auto-update pause switch must NEVER block manual
+        // `memcloud upgrade`.
+        // Re-validate manifest URLs against release download TLS policy so a
+        // loopback dev cloud server cannot downgrade release downloads to HTTP
+        // unless explicit test/dev loopback opt-in is active.
+        let validatedPrimary: string | null = null;
+        try {
+          validatedPrimary = validateManifestUrl(
+            policyResult.policy.manifest_url,
+            { allowLoopbackHttp: allowLoopbackRelease },
+          ).href;
+        } catch {
+          validatedPrimary = null;
+        }
+        if (validatedPrimary !== null) {
+          const validFallbacks: string[] = [];
+          for (const candidate of [
+            ...policyResult.policy.fallback_manifest_urls,
+            ...(envFallbackManifestUrls ?? []),
+          ]) {
+            if (candidate === validatedPrimary) continue;
+            try {
+              const checked: string = validateManifestUrl(candidate, {
+                allowLoopbackHttp: allowLoopbackRelease,
+              }).href;
+              if (checked !== validatedPrimary) validFallbacks.push(checked);
+            } catch {
+              // Skip untrusted/non-HTTPS fallback entries.
+            }
+          }
+          const uniqueFallbacks = [...new Set(validFallbacks)];
+          return {
+            kind: "remote",
+            manifestUrl: validatedPrimary,
+            channel: parsed.releaseChannel,
+            ...(uniqueFallbacks.length > 0
+              ? { fallbackManifestUrls: uniqueFallbacks }
+              : {}),
+            ...(allowedHosts ? { allowedHosts } : {}),
+          };
+        }
+      }
+    }
+
+    const cloudBaseUrl =
+      auth?.baseUrl ??
+      resolveConnectorCloudBaseUrl(upgradeDataDir, environment);
+    if (
+      cloudBaseUrl &&
+      (!isLoopbackUrl(cloudBaseUrl) || allowLoopbackRelease)
+    ) {
+      const cloudManifestUrl = `${cloudBaseUrl}/releases/latest/release-manifest.json`;
+      const fallbacks = [
+        ...(envFallbackManifestUrls ?? []),
+        DEFAULT_UPGRADE_RELEASE_MANIFEST_URL,
+        ...DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS,
+      ].filter((url) => url !== cloudManifestUrl);
+      return {
+        kind: "remote",
+        manifestUrl: cloudManifestUrl,
+        channel: parsed.releaseChannel,
+        fallbackManifestUrls: [...new Set(fallbacks)],
+        ...(allowedHosts ? { allowedHosts } : {}),
+      };
+    }
+
+    return {
+      kind: "remote",
+      manifestUrl: DEFAULT_UPGRADE_RELEASE_MANIFEST_URL,
+      channel: parsed.releaseChannel,
+      fallbackManifestUrls:
+        envFallbackManifestUrls ?? DEFAULT_UPGRADE_FALLBACK_MANIFEST_URLS,
+      ...(allowedHosts ? { allowedHosts } : {}),
+    };
+  }
+
+  throw new Error("release_manifest_url_unavailable");
 }
 
 function parseFallbackManifestUrls(value: string | undefined): string[] | undefined {
@@ -566,6 +749,66 @@ async function acquireRemoteInstallSource(
     platform: process.platform,
     arch: process.arch,
     allowedHosts: selection.allowedHosts,
+  });
+}
+
+async function resolveRemoteUpgradePreview(
+  selection: Extract<InstallSourceSelection, { kind: "remote" }>,
+  options: {
+    currentBuildNumber: number;
+    allowDowngrade: boolean;
+    allowLoopbackHttp?: boolean;
+  },
+  controls: RunControls,
+): Promise<ResolvedRuntimeRelease> {
+  const fn =
+    controls.resolveLatestRuntimeRelease ??
+    (controls.resolveRuntimeRelease as
+      | typeof resolveLatestRuntimeRelease
+      | undefined) ??
+    resolveLatestRuntimeRelease;
+  return fn({
+    manifestUrl: selection.manifestUrl,
+    ...(selection.fallbackManifestUrls
+      ? { fallbackManifestUrls: selection.fallbackManifestUrls }
+      : {}),
+    currentBuildNumber: options.currentBuildNumber,
+    allowDowngrade: options.allowDowngrade,
+    channel: selection.channel,
+    platform: process.platform,
+    arch: process.arch,
+    allowedHosts: selection.allowedHosts,
+    ...(options.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}),
+  });
+}
+
+async function acquireRemoteUpgradeSource(
+  selection: Extract<InstallSourceSelection, { kind: "remote" }>,
+  options: {
+    currentBuildNumber: number;
+    allowDowngrade: boolean;
+    allowLoopbackHttp?: boolean;
+  },
+  controls: RunControls,
+): Promise<AcquiredRuntimeDistribution> {
+  const fn =
+    controls.acquireLatestRuntimeDistribution ??
+    (controls.acquireRuntimeDistribution as
+      | typeof acquireLatestRuntimeDistribution
+      | undefined) ??
+    acquireLatestRuntimeDistribution;
+  return fn({
+    manifestUrl: selection.manifestUrl,
+    ...(selection.fallbackManifestUrls
+      ? { fallbackManifestUrls: selection.fallbackManifestUrls }
+      : {}),
+    currentBuildNumber: options.currentBuildNumber,
+    allowDowngrade: options.allowDowngrade,
+    channel: selection.channel,
+    platform: process.platform,
+    arch: process.arch,
+    allowedHosts: selection.allowedHosts,
+    ...(options.allowLoopbackHttp ? { allowLoopbackHttp: true } : {}),
   });
 }
 
@@ -1107,6 +1350,7 @@ async function runCommand(
     // declared command, and lifecycle is exactly where scripts need it.
     if (arguments_.length !== (asJson ? 2 : 1)) return usage();
     const config = resolveRuntimeCliConfig(environment, process.argv[1]);
+    await recoverInterruptedSwapIfNeeded(config.dataDir).catch(() => undefined);
     // A failed upgrade migration froze this home: its service exits without
     // migrating. `start`/`restart` is an explicit retry, run here in the
     // foreground; success lifts the freeze and turns the service back on.
@@ -1597,6 +1841,11 @@ async function runCommand(
     const parsed = parseStatusCommand(named, arguments_.slice(1));
     if (!parsed) return usage();
     const config = resolveRuntimeCliConfig(environment, process.argv[1]);
+    if (named === "status") {
+      await recoverInterruptedSwapIfNeeded(config.dataDir).catch(
+        () => undefined,
+      );
+    }
     const serviceId =
       (controls.platform ?? process.platform) === "darwin" &&
       process.getuid?.() !== undefined
@@ -1619,6 +1868,8 @@ async function runCommand(
             controls.inspectLaunchd,
             controls.platform,
             serviceId ?? undefined,
+            environment,
+            process.argv[1],
           ),
         render: (report) => renderStatusText(report, "Runtime 状态"),
       });
@@ -1637,6 +1888,8 @@ async function runCommand(
       controls.inspectLaunchd,
       controls.platform,
       serviceId ?? undefined,
+      environment,
+      process.argv[1],
     );
     const report = snapshot.value;
     emit(
@@ -3012,6 +3265,7 @@ async function runCommand(
         parsed.home,
         environment.LOCALAPPDATA,
         hourlyIsolationFromEnvironment(environment).hourlyPackageId,
+        environment,
       );
       if (
         path.resolve(parsed.installRoot) !== path.resolve(expectedInstallRoot)
@@ -3569,6 +3823,12 @@ async function runCommand(
         ...(controls.openBrowser
           ? { openBrowser: (url: string) => void controls.openBrowser?.(url) }
           : {}),
+        ...(controls.connectorHttpRequest
+          ? { httpRequest: controls.connectorHttpRequest }
+          : {}),
+        ...(controls.reportConnectorStatusOnce
+          ? { reportConnectorStatus: controls.reportConnectorStatusOnce }
+          : {}),
       });
     }
     if (command === "logout") return runLogoutCommand(options);
@@ -3694,12 +3954,24 @@ async function runConnectCommand(options: {
         ? {
             ...loginOptions,
             ...(loginOpenBrowser ? { openBrowser: loginOpenBrowser } : {}),
+            ...(runControls?.connectorHttpRequest
+              ? { httpRequest: runControls.connectorHttpRequest }
+              : {}),
+            ...(runControls?.reportConnectorStatusOnce
+              ? { reportConnectorStatus: runControls.reportConnectorStatusOnce }
+              : {}),
             out: () => {},
             err: () => {},
           }
         : {
             ...loginOptions,
             ...(loginOpenBrowser ? { openBrowser: loginOpenBrowser } : {}),
+            ...(runControls?.connectorHttpRequest
+              ? { httpRequest: runControls.connectorHttpRequest }
+              : {}),
+            ...(runControls?.reportConnectorStatusOnce
+              ? { reportConnectorStatus: runControls.reportConnectorStatusOnce }
+              : {}),
           },
     );
     if (loginCode !== EXIT_OK) {
@@ -3712,6 +3984,19 @@ async function runConnectCommand(options: {
     }
   } else {
     persistCloudConfig(cloudUrl, environment);
+    await reportCurrentConnectorStatusBestEffort({
+      dataDir: config.dataDir,
+      environment,
+      executable: process.argv[1],
+      platform: runControls?.platform ?? process.platform,
+      cloudBaseUrl: cloudUrl,
+      ...(runControls?.connectorHttpRequest
+        ? { httpRequest: runControls.connectorHttpRequest }
+        : {}),
+      ...(runControls?.reportConnectorStatusOnce
+        ? { reportConnectorStatus: runControls.reportConnectorStatusOnce }
+        : {}),
+    });
     if (!json) emit("已登录。\n");
   }
 
@@ -4611,6 +4896,21 @@ function parseCloudCommand(
       return EXIT_FAILED;
     }
   }
+  if (command === "auto-update") {
+    const parsed = parseAutoUpdateArgs(
+      arguments_.slice(1),
+      controls.platform ?? process.platform,
+    );
+    if (parsed === null) return usage();
+    return runAutoUpdateCommand({
+      args: parsed,
+      environment,
+      executable: process.argv[1],
+      platform: controls.platform ?? process.platform,
+      httpRequest: controls.connectorHttpRequest,
+      reportConnectorStatus: controls.reportConnectorStatusOnce,
+    });
+  }
   if (command === "upgrade") {
     const parsed = parseInstallOptions(
       arguments_.slice(1),
@@ -4621,266 +4921,516 @@ function parseCloudCommand(
     const explicitHome =
       resolveHomeDirectory(environment) !== undefined ||
       arguments_.includes("--home");
-    const sourceSelection = await selectInstallSource(
-      parsed,
-      environment,
-      { useDefaultUpgradeManifest: true },
-    ).catch((error: unknown) => {
-      process.stderr.write(
-        `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
-      );
-      return null;
-    });
-    if (sourceSelection === null) return EXIT_FAILED;
-    if (sourceSelection.kind === "remote" && !parsed.confirmed) {
-      const resolved = await resolveRemoteInstallPreview(
-        sourceSelection,
+    const hostPlatform =
+      process.platform === "win32"
+        ? "win32"
+        : process.platform === "darwin"
+          ? "darwin"
+          : "linux";
+    const canonicalDataDir =
+      parsed.dataDir ??
+      runtimeInstallLayout({
+        platform: hostPlatform,
+        home: parsed.home,
+        installRoot: parsed.installRoot,
+        ...hourlyIsolationFromEnvironment(environment),
+      }).dataDir;
+    const allowLoopbackRelease = isLoopbackHttpOptIn(environment);
+
+    const runUpgradeFlow = async (): Promise<number> => {
+      const localInfo = await resolveLocalConnectorBuildInfo({
+        environment,
+        executable: process.argv[1],
+        installRoot: parsed.installRoot,
+        platform: controls.platform ?? process.platform,
+      });
+      const currentBuildNumber = localInfo.buildNumber ?? 0;
+      const emitUpToDate = () => {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              schema_version: 1,
+              product: PRODUCT,
+              command: "upgrade",
+              status: "up_to_date",
+              up_to_date: true,
+              current_version: localInfo.version,
+              current_build_number: localInfo.buildNumber,
+              install_root: parsed.installRoot,
+              data_dir: canonicalDataDir,
+              data_preserved: true,
+              apply: false,
+              message: "当前连接器已是最新版本，无需升级。",
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return EXIT_OK;
+      };
+      const sourceSelection = await selectInstallSource(parsed, environment, {
+        useDefaultUpgradeManifest: true,
         controls,
-      ).catch((error: unknown) => {
+        dataDir: canonicalDataDir,
+      }).catch((error: unknown) => {
         process.stderr.write(
           `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
         );
         return null;
       });
-      if (resolved === null) return EXIT_FAILED;
-      process.stdout.write(
-        `${JSON.stringify({ release: remoteReleasePlan(resolved), install_root: parsed.installRoot, data_dir: parsed.dataDir ?? resolveDefaultDataDir(parsed.home, environment), data_preserved: true, apply: false }, null, 2)}\n`,
-      );
-      return EXIT_OK;
-    }
-    await using acquired =
-      sourceSelection.kind === "remote"
-        ? await acquireRemoteInstallSource(sourceSelection, controls).catch(
-            (error: unknown) => {
+      if (sourceSelection === null) return EXIT_FAILED;
+      if (sourceSelection.kind === "remote" && !parsed.confirmed) {
+        let alreadyLatest = false;
+        const resolved = await resolveRemoteUpgradePreview(
+          sourceSelection,
+          {
+            currentBuildNumber,
+            allowDowngrade: parsed.allowDowngrade,
+            allowLoopbackHttp:
+              allowLoopbackRelease &&
+              isLoopbackUrl(sourceSelection.manifestUrl),
+          },
+          controls,
+        ).catch((error: unknown) => {
+          if (
+            error instanceof Error &&
+            error.message === "release_not_newer"
+          ) {
+            alreadyLatest = true;
+            return null;
+          }
+          process.stderr.write(
+            `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
+          );
+          return null;
+        });
+        if (alreadyLatest) return emitUpToDate();
+        if (resolved === null) return EXIT_FAILED;
+        process.stdout.write(
+          `${JSON.stringify({ release: remoteReleasePlan(resolved), install_root: parsed.installRoot, data_dir: canonicalDataDir, data_preserved: true, apply: false }, null, 2)}\n`,
+        );
+        return EXIT_OK;
+      }
+
+      let alreadyLatest = false;
+      await using acquired =
+        sourceSelection.kind === "remote"
+          ? await acquireRemoteUpgradeSource(
+              sourceSelection,
+              {
+                currentBuildNumber,
+                allowDowngrade: parsed.allowDowngrade,
+                allowLoopbackHttp:
+                  allowLoopbackRelease &&
+                  isLoopbackUrl(sourceSelection.manifestUrl),
+              },
+              controls,
+            ).catch((error: unknown) => {
+              if (
+                error instanceof Error &&
+                error.message === "release_not_newer"
+              ) {
+                alreadyLatest = true;
+                return null;
+              }
               process.stderr.write(
                 `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
               );
               return null;
-            },
-          )
-        : null;
-    if (sourceSelection.kind === "remote" && acquired === null) {
-      return EXIT_FAILED;
-    }
-    const installSource =
-      sourceSelection.kind === "local"
-        ? sourceSelection.source
-        : acquired!.distribution;
-    const plan = await planLocalInstallOrError(
-      "upgrade",
-      asJson,
-      installSource,
-      parsed.installRoot,
-      parsed.allowDowngrade,
-    );
-    if (plan === null) return EXIT_FAILED;
-    const layout = runtimeInstallLayout({
-      platform: plan.platform,
-      home: parsed.home,
-      installRoot: canonicalManagedServiceRoot(
-        plan.platform,
-        plan.current_link,
-      ),
-      dataDir: parsed.dataDir,
-      ...hourlyIsolationFromEnvironment(environment),
-    });
-    const cliLink = await planCliLink({
-      home: parsed.home,
-      installRoot: plan.install_root,
-      binDirectory: parsed.binDirectory,
-      platform: plan.platform,
-    });
-    const companionLinks = await planCliCompanionLinks(cliLink);
-    const memhubLink =
-      companionLinks.find(
-        (link) =>
-          normalizedCommandBasename(link.link_path, plan.platform) ===
-          "memcloud",
-      ) ?? null;
-    const blockedCompanion = companionLinks.find(
-      (link) => link.status === "blocked",
-    );
-    const serviceOptions = {
-      uid: parsed.uid,
-      xdgConfigHome: parsed.xdgConfigHome,
-      localAppData: environment.LOCALAPPDATA,
-    };
-    const service = planUserService(layout, serviceOptions);
-    if (!parsed.confirmed) {
-      process.stdout.write(
-        `${JSON.stringify({ distribution: plan, cli: cliLink, cli_aliases: companionLinks, memhub_cli: memhubLink, service, apply: false }, null, 2)}\n`,
-      );
-      return service.status === "ready" &&
-        cliLink.status === "present" &&
-        blockedCompanion === undefined
-        ? 0
-        : 4;
-    }
-    if (
-      service.status !== "ready" ||
-      cliLink.status !== "present" ||
-      blockedCompanion !== undefined
-    )
-      return 4;
-    const receipt = await applyLocalInstall(plan).catch((error: unknown) => {
-      process.stderr.write(
-        `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
-      );
-      return null;
-    });
-    if (receipt === null) return EXIT_FAILED;
-    const memhubReceipts: Array<
-      Awaited<ReturnType<typeof installManagedCliLink>>
-    > = [];
-    let previousOwner:
-      | Awaited<ReturnType<typeof claimCliServiceOwnership>>
-      | undefined;
-    let migrated = false;
-    // `null` until the migration is handed this home; "failed" if it threw.
-    let migrationState: SdkMigrationResult["state"] | "failed" | null = null;
-    /**
-     * Restore the previous version's files and ownership. Only used for a
-     * failure before the migration ran: the previous Runtime was never stopped
-     * and the service never restarted, so nothing new starts serving. After
-     * the migration has been handed the home the upgrade never rolls back:
-     * the previous Runtime may predate the migration gate and would serve a
-     * home that is not on SDK authority.
-     */
-    const rollbackUpgrade = async (): Promise<void> => {
-      for (const receipt of memhubReceipts.reverse()) {
-        await rollbackManagedCliLink(receipt);
+            })
+          : null;
+      if (alreadyLatest) return emitUpToDate();
+      if (sourceSelection.kind === "remote" && acquired === null) {
+        return EXIT_FAILED;
       }
-      await rollbackLocalInstall(receipt);
-      if (previousOwner !== undefined) {
-        await restoreServiceOwnership(layout.dataDir, previousOwner).catch(
-          () => undefined,
-        );
-      }
-    };
-    /**
-     * After a migration that did not finish, make sure the process holding the
-     * data dir is the new version's service (gated: it keeps Core down while
-     * the migration is deferred) and not the previous Runtime. The migration
-     * fence already stopped it unless the status probe itself failed.
-     */
-    const keepUpgradedRuntimeOffLegacyHome = async (): Promise<void> => {
-      try {
-        await restartUserService(layout, serviceOptions);
-      } catch {
-        await (controls.stopRuntime ?? stopRuntimeProcess)({
-          dataDir: parsed.dataDir ?? layout.dataDir,
-          probeIdentity,
-        }).catch(() => undefined);
-      }
-    };
-    try {
-      for (const link of companionLinks) {
-        memhubReceipts.push(await installManagedCliLink(link));
-      }
-      previousOwner = await claimCliServiceOwnership(layout.dataDir);
-      migrationState = "failed";
-      const migration = await (
-        controls.migrateSdkData ?? migrateSdkDataBeforeStart
-      )({
-        coreCommand: layout.coreCommand,
-        dataDir: parsed.dataDir ?? layout.dataDir,
-        runtimeBuild: String(plan.build_number ?? plan.version),
+      const installSource =
+        sourceSelection.kind === "local"
+          ? sourceSelection.source
+          : acquired!.distribution;
+      const plan = await planLocalInstallOrError(
+        "upgrade",
         asJson,
-        caller: "cli-upgrade",
-        sourceRuntime: await readInstalledRuntimeSource(
-          plan.install_root,
-          receipt.previous_current_target,
+        installSource,
+        parsed.installRoot,
+        parsed.allowDowngrade,
+      );
+      if (plan === null) return EXIT_FAILED;
+      const layout = runtimeInstallLayout({
+        platform: plan.platform,
+        home: parsed.home,
+        installRoot: canonicalManagedServiceRoot(
+          plan.platform,
+          plan.current_link,
         ),
+        dataDir: canonicalDataDir,
+        ...hourlyIsolationFromEnvironment(environment),
       });
-      migrationState = migration.state;
-      if (migration.state === "deferred") {
-        // Stay on the new version. Its Runtime service refuses to spawn Core
-        // while the migration is deferred, so nothing serves the legacy home;
-        // rolling back would restart the old Runtime, which has no such gate.
-        await keepUpgradedRuntimeOffLegacyHome();
-        process.stderr.write(
-          `${JSON.stringify(sdkMigrationFailure("upgrade", migration.code ?? "sdk_migration_incomplete", parsed.dataDir ?? layout.dataDir, "upgrade", migration.dataRestored === true), null, 2)}\n`,
+      let resolvedBinDirectory = parsed.binDirectory;
+      if (resolvedBinDirectory === undefined) {
+        const installerPath = await planInstallerPathRemoval(
+          plan.install_root,
+        ).catch(() => null);
+        const recordedLinkPath = installerPath?.links[0]?.path;
+        if (recordedLinkPath) {
+          const recordedPaths =
+            plan.platform === "win32" ? path.win32 : path.posix;
+          resolvedBinDirectory = recordedPaths.dirname(recordedLinkPath);
+        } else {
+          const rootPaths =
+            plan.platform === "win32" ? path.win32 : path.posix;
+          const bundledBin = rootPaths.join(plan.install_root, "bin");
+          const bundledName =
+            plan.platform === "win32" ? "memcloud.cmd" : "memcloud";
+          const hasBundledCli = await lstat(
+            rootPaths.join(bundledBin, bundledName),
+          )
+            .then(() => true)
+            .catch(() => false);
+          if (hasBundledCli) {
+            resolvedBinDirectory = bundledBin;
+          }
+        }
+      }
+      const cliLink = await planCliLink({
+        home: parsed.home,
+        installRoot: plan.install_root,
+        binDirectory: resolvedBinDirectory,
+        platform: plan.platform,
+      });
+      const companionLinks = await planCliCompanionLinks(cliLink);
+      const memhubLink =
+        companionLinks.find(
+          (link) =>
+            normalizedCommandBasename(link.link_path, plan.platform) ===
+            "memcloud",
+        ) ?? null;
+      const blockedCompanion = companionLinks.find(
+        (link) => link.status === "blocked",
+      );
+      const serviceOptions = {
+        uid: parsed.uid,
+        xdgConfigHome: parsed.xdgConfigHome,
+        localAppData: environment.LOCALAPPDATA,
+      };
+      const service = planUserService(layout, serviceOptions);
+      const cliLinkReady =
+        cliLink.status === "present" || cliLink.status === "create";
+      if (!parsed.confirmed) {
+        process.stdout.write(
+          `${JSON.stringify({ distribution: plan, cli: cliLink, cli_aliases: companionLinks, memhub_cli: memhubLink, service, apply: false }, null, 2)}\n`,
         );
-        return EXIT_FAILED;
+        return service.status === "ready" &&
+          cliLinkReady &&
+          blockedCompanion === undefined
+          ? 0
+          : 4;
       }
-      // From here a failure keeps the new version: an older Runtime either
-      // refuses a migrated home or, predating the migration gate, would serve
-      // one that is not on SDK authority.
-      migrated =
-        migration.state === "cutover" || migration.state === "complete";
-      await restartUserService(layout, serviceOptions);
-      const dataDir = parsed.dataDir ?? layout.dataDir;
-      const previousInstanceId = await readRuntimeServiceInstanceId(dataDir);
-      // A restart that returns without error only means launchd/systemd
-      // accepted the command. O-22: the first `upgrade` implementation
-      // reported success even when the new artifact crash-looped, leaving
-      // `current` on a version that never came up. Verify the restarted
-      // Runtime actually becomes healthy; if it does not, fail loudly. It is
-      // not rolled back (product rule: SDK authority or not serving at all).
-      const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
-      const ready = previousInstanceId
-        ? await readyFn(dataDir, defaultRuntimeReadyTimeoutMs(), {
-            previousInstanceId,
-            requireNewInstance: true,
-          })
-        : await readyFn(dataDir);
-      if (!ready && migrated) {
+      if (
+        service.status !== "ready" ||
+        !cliLinkReady ||
+        blockedCompanion !== undefined
+      ) {
+        const blockedReason =
+          service.status !== "ready"
+            ? (service.blocked_reason ?? "runtime_service_plan_blocked")
+            : !cliLinkReady
+              ? (cliLink.blocked_reason ?? "cli_link_blocked")
+              : (blockedCompanion?.blocked_reason ?? "cli_alias_blocked");
         process.stderr.write(
-          `${JSON.stringify(notReadyAfterMigration("upgrade"), null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              schema_version: 1,
+              product: PRODUCT,
+              command: "upgrade",
+              status: "error",
+              code: blockedReason,
+              exit_code: EXIT_PLAN_BLOCKED,
+              service_status: service.status,
+              cli_status: cliLink.status,
+              ...(blockedCompanion
+                ? { blocked_alias: blockedCompanion.link_path }
+                : {}),
+              next_step:
+                "请检查服务计划或 CLI 命令链接状态（可不带 --yes 运行 memcloud upgrade 查看详情）。",
+            },
+            null,
+            2,
+          )}\n`,
         );
-        return EXIT_FAILED;
+        return EXIT_PLAN_BLOCKED;
       }
-      if (!ready) {
-        // Not rolled back: see `rollbackUpgrade`. If the service is blocked on
-        // the migration (it re-runs it before spawning Core), say so.
-        const blocked = await runtimeMigrationBlock(dataDir, "upgrade");
-        process.stderr.write(
-          `${JSON.stringify(blocked ?? notReadyAfterUpgrade("upgrade"), null, 2)}\n`,
-        );
-        return EXIT_FAILED;
-      }
-      if (explicitHome) {
-        await writeInstallReceipt({
-          path: defaultInstallReceiptPath(parsed.home),
-          dataDir: layout.dataDir,
-          installRoot: plan.install_root,
-          home: parsed.home,
-        });
-      }
-    } catch (error) {
-      if (migrationState === null) {
-        await rollbackUpgrade();
+      const receipt = await applyLocalInstall(plan).catch((error: unknown) => {
         process.stderr.write(
           `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
         );
-        return EXIT_FAILED;
-      }
-      if (migrated) {
-        // An older Runtime refuses a migrated home: keep the new version.
+        return null;
+      });
+      if (receipt === null) return EXIT_FAILED;
+      const hasPreviousVersion = receipt.previous_current_target !== null;
+      const previousDirName = extractPreviousDirName(
+        plan.install_root,
+        receipt.previous_current_target,
+        plan.platform,
+      );
+      const memhubReceipts: Array<
+        Awaited<ReturnType<typeof installManagedCliLink>>
+      > = [];
+      let previousOwner:
+        | Awaited<ReturnType<typeof claimCliServiceOwnership>>
+        | undefined;
+      let migrated = false;
+      // `null` until the migration is handed this home; "failed" if it threw.
+      let migrationState: SdkMigrationResult["state"] | "failed" | null = null;
+      const dataDir = canonicalDataDir;
+      /**
+       * Restore the previous version's files and ownership. Used for a failure
+       * before the migration ran, OR when `migration.state === "not_required"`
+       * and a previous version exists so a crash-looping new artifact does not
+       * leave the user with a dead service. Never used once migration ran
+       * (`cutover` / `complete` / `deferred` / `failed`).
+       */
+      const rollbackUpgrade = async (rollbackOptions?: {
+        tolerateLockedCleanup?: boolean;
+      }): Promise<void> => {
+        for (const item of memhubReceipts.reverse()) {
+          await rollbackManagedCliLink(item);
+        }
+        try {
+          await rollbackLocalInstall(receipt, {
+            beforeSwap: async () => {
+              await (controls.stopRuntime ?? stopRuntimeProcess)({
+                dataDir,
+                probeIdentity,
+              }).catch(() => undefined);
+            },
+          });
+        } catch (rollbackError) {
+          const errCode = (rollbackError as NodeJS.ErrnoException | null)?.code;
+          const isLocked =
+            rollbackOptions?.tolerateLockedCleanup === true &&
+            typeof errCode === "string" &&
+            (errCode === "EBUSY" ||
+              errCode === "EPERM" ||
+              errCode === "EACCES");
+          if (!isLocked) throw rollbackError;
+          // On Windows, deleting a locked failed version directory can fail
+          // with EBUSY/EPERM after (or during) rollback. Ensure `current` is
+          // flipped back without failing ownership restore & service restart.
+          if (previousDirName !== null) {
+            const curRaw = await readlink(plan.current_link).catch(() => null);
+            if (curRaw !== null) {
+              const p = plan.platform === "win32" ? path.win32 : path.posix;
+              const curTarget = p.resolve(
+                plan.install_root,
+                normalizeReadlinkTarget(curRaw, plan.platform),
+              );
+              if (
+                sameFilePath(curTarget, plan.version_directory, plan.platform)
+              ) {
+                await flipCurrentLinkAtomic({
+                  installRoot: plan.install_root,
+                  targetDirName: previousDirName,
+                  platform: plan.platform,
+                });
+              }
+            }
+          }
+        }
+        if (previousOwner !== undefined) {
+          await restoreServiceOwnership(layout.dataDir, previousOwner).catch(
+            () => undefined,
+          );
+        }
+      };
+      const rollbackAndRestartPrevious = async (): Promise<boolean> => {
+        try {
+          await (controls.stopRuntime ?? stopRuntimeProcess)({
+            dataDir,
+            probeIdentity,
+          }).catch(() => undefined);
+          await rollbackUpgrade({ tolerateLockedCleanup: true });
+          await restartUserService(layout, serviceOptions);
+          const recovered = await (
+            controls.waitForRuntimeReady ?? waitForRuntimeReady
+          )(dataDir);
+          return recovered;
+        } catch {
+          return false;
+        }
+      };
+      const keepUpgradedRuntimeOffLegacyHome = async (): Promise<void> => {
+        try {
+          await restartUserService(layout, serviceOptions);
+        } catch {
+          await (controls.stopRuntime ?? stopRuntimeProcess)({
+            dataDir,
+            probeIdentity,
+          }).catch(() => undefined);
+        }
+      };
+      try {
+        for (const link of companionLinks) {
+          memhubReceipts.push(await installManagedCliLink(link));
+        }
+        previousOwner = await claimCliServiceOwnership(layout.dataDir);
+        migrationState = "failed";
+        const migration = await (
+          controls.migrateSdkData ?? migrateSdkDataBeforeStart
+        )({
+          coreCommand: layout.coreCommand,
+          dataDir,
+          runtimeBuild: String(plan.build_number ?? plan.version),
+          asJson,
+          caller: "cli-upgrade",
+          sourceRuntime: await readInstalledRuntimeSource(
+            plan.install_root,
+            receipt.previous_current_target,
+          ),
+        });
+        migrationState = migration.state;
+        if (migration.state === "deferred") {
+          await keepUpgradedRuntimeOffLegacyHome();
+          process.stderr.write(
+            `${JSON.stringify(sdkMigrationFailure("upgrade", migration.code ?? "sdk_migration_incomplete", dataDir, "upgrade", migration.dataRestored === true), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        migrated =
+          migration.state === "cutover" || migration.state === "complete";
+        const previousInstanceId = await readRuntimeServiceInstanceId(dataDir);
+        await restartUserService(layout, serviceOptions);
+        const readyFn = controls.waitForRuntimeReady ?? waitForRuntimeReady;
+        const ready = previousInstanceId
+          ? await readyFn(dataDir, defaultRuntimeReadyTimeoutMs(), {
+              previousInstanceId,
+              requireNewInstance: true,
+            })
+          : await readyFn(dataDir);
+        if (!ready && migrated) {
+          process.stderr.write(
+            `${JSON.stringify(notReadyAfterMigration("upgrade"), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        if (!ready) {
+          const blocked = await runtimeMigrationBlock(dataDir, "upgrade");
+          if (blocked) {
+            process.stderr.write(`${JSON.stringify(blocked, null, 2)}\n`);
+            return EXIT_FAILED;
+          }
+          if (migration.state === "not_required" && hasPreviousVersion) {
+            const rolledBack = await rollbackAndRestartPrevious();
+            process.stderr.write(
+              `${JSON.stringify(
+                {
+                  schema_version: 1,
+                  product: PRODUCT,
+                  command: "upgrade",
+                  status: "error",
+                  code: "upgrade_health_check_failed",
+                  rolled_back: rolledBack,
+                  message: rolledBack
+                    ? "新版本 Runtime 未能在限定时间内就绪，已自动回滚并恢复上一版本运行。请运行 memcloud logs 查看失败原因。"
+                    : "新版本 Runtime 未能在限定时间内就绪，且自动回滚未能恢复服务。请运行 memcloud doctor 检查服务状态。",
+                  issues_url: MIGRATION_ISSUES_URL,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            return EXIT_FAILED;
+          }
+          process.stderr.write(
+            `${JSON.stringify(notReadyAfterUpgrade("upgrade"), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        if (explicitHome) {
+          await writeInstallReceipt({
+            path: defaultInstallReceiptPath(parsed.home),
+            dataDir: layout.dataDir,
+            installRoot: plan.install_root,
+            home: parsed.home,
+          });
+        }
+        await recordPostInstallStateBestEffort({
+          dataDir,
+          installRoot: plan.install_root,
+          previousDirName,
+          environment,
+          executable: process.argv[1],
+          platform: plan.platform,
+          versionOverride: plan.version,
+          buildNumberOverride: plan.build_number,
+          httpRequest: controls.connectorHttpRequest,
+          reportConnectorStatus: controls.reportConnectorStatusOnce,
+        }).catch(() => undefined);
+      } catch (error) {
+        if (migrationState === null) {
+          await rollbackUpgrade();
+          process.stderr.write(
+            `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        if (migrated) {
+          process.stderr.write(
+            `${JSON.stringify(notReadyAfterMigration("upgrade"), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        if (migrationState === "failed") {
+          await keepUpgradedRuntimeOffLegacyHome();
+          process.stderr.write(
+            `${JSON.stringify(sdkMigrationFailure("upgrade", sdkMigrationErrorCode(error), dataDir), null, 2)}\n`,
+          );
+          return EXIT_FAILED;
+        }
+        // `not_required`: restart threw before migration touched the home.
+        if (hasPreviousVersion) {
+          const rolledBack = await rollbackAndRestartPrevious();
+          process.stderr.write(
+            `${JSON.stringify(
+              {
+                schema_version: 1,
+                product: PRODUCT,
+                command: "upgrade",
+                status: "error",
+                code: serviceErrorDocument("upgrade", error).code,
+                rolled_back: rolledBack,
+                message: rolledBack
+                  ? "新版本服务重启失败，已自动回滚并恢复上一版本运行。请运行 memcloud logs 查看失败原因。"
+                  : "新版本服务重启失败，且自动回滚未能恢复服务。请运行 memcloud doctor 检查服务状态。",
+                issues_url: MIGRATION_ISSUES_URL,
+              },
+              null,
+              2,
+            )}\n`,
+          );
+          return EXIT_FAILED;
+        }
         process.stderr.write(
-          `${JSON.stringify(notReadyAfterMigration("upgrade"), null, 2)}\n`,
+          `${JSON.stringify(notReadyAfterUpgrade("upgrade", error), null, 2)}\n`,
         );
         return EXIT_FAILED;
       }
-      if (migrationState === "failed") {
-        // The migration itself threw: its outcome is unknown, so treat the
-        // home as not migrated and keep the old Runtime off it.
-        await keepUpgradedRuntimeOffLegacyHome();
-        process.stderr.write(
-          `${JSON.stringify(sdkMigrationFailure("upgrade", sdkMigrationErrorCode(error), parsed.dataDir ?? layout.dataDir), null, 2)}\n`,
-        );
-        return EXIT_FAILED;
-      }
-      // `not_required`: the restart itself failed. Stay on the new version.
+      process.stdout.write(
+        `${JSON.stringify({ distribution: plan, cli: cliLink, cli_aliases: companionLinks, memhub_cli: memhubLink, service, apply: true }, null, 2)}\n`,
+      );
+      return 0;
+    };
+
+    if (!parsed.confirmed) {
+      return runUpgradeFlow();
+    }
+    try {
+      return await withUpgradeLock(canonicalDataDir, runUpgradeFlow);
+    } catch (error) {
       process.stderr.write(
-        `${JSON.stringify(notReadyAfterUpgrade("upgrade", error), null, 2)}\n`,
+        `${JSON.stringify(serviceErrorDocument("upgrade", error), null, 2)}\n`,
       );
       return EXIT_FAILED;
     }
-    process.stdout.write(
-      `${JSON.stringify({ distribution: plan, cli: cliLink, cli_aliases: companionLinks, memhub_cli: memhubLink, service, apply: true }, null, 2)}\n`,
-    );
-    return 0;
   }
   return usage();
 }
@@ -6011,6 +6561,8 @@ async function readStatusSnapshot(
   inspectLaunchd?: RunControls["inspectLaunchd"],
   platform: NodeJS.Platform = process.platform,
   serviceId = RUNTIME_SERVICE_ID,
+  environment: NodeJS.ProcessEnv = process.env,
+  executable: string | undefined = process.argv[1],
 ): Promise<WatchRead<StatusDocument>> {
   assertNotAborted(signal);
   let runtime = await inspectRuntimeStatus({
@@ -6051,10 +6603,20 @@ async function readStatusSnapshot(
       ? await attachReader(dataDir)
       : { reader: null, failure: undefined };
   assertNotAborted(signal);
+  const [background, connectorUpdate] = await Promise.all([
+    inspectBridge(dataDir),
+    readConnectorUpdateStatus({
+      dataDir,
+      environment,
+      executable,
+      platform,
+    }).catch(() => null),
+  ]);
   const report = await composeStatusReport({
     dataDir,
     runtime,
-    background: await inspectBridge(dataDir),
+    background,
+    connectorUpdate,
     reader:
       attached.reader && signal
         ? readerWithSignal(attached.reader, signal)
@@ -7914,6 +8476,12 @@ function serviceErrorDocument(
       "当前下载源速度过慢且备用源不可用；请检查网络/代理后重试。",
     release_disk_space_insufficient:
       "磁盘空间不足，未下载或切换 Runtime；请释放空间后重试。",
+    release_downgrade_refused:
+      "目标版本构建号低于当前版本，已拒绝降级；如确需降级请显式附加 --allow-downgrade。",
+    release_channel_mismatch:
+      "远程清单发布通道与当前请求的 --channel 不一致，已拒绝跨通道升级。",
+    upgrade_lock_busy:
+      "另一项连接器更新或升级任务正在进行中；请稍后重试。",
     ENOENT:
       command === "install" || command === "upgrade"
         ? "离线发行目录不存在或不完整；请检查 --source 路径及其中的 manifest.json，或移除 --source 改用同版本 Release。"
@@ -8273,6 +8841,7 @@ function parseInstallOptions(
       resolvedHome,
       environment.LOCALAPPDATA,
       hourlyIsolationFromEnvironment(environment).hourlyPackageId,
+      environment,
     );
   return resolvedSource
     ? {
@@ -8444,7 +9013,15 @@ export function defaultInstallRoot(
   home: string,
   localAppData?: string,
   hourlyPackageId?: string,
+  environment?: NodeJS.ProcessEnv,
 ): string {
+  const safeEnvRoot = normalizeSafeInstallRoot(
+    environment?.ONE_MEMORY_INSTALL_ROOT,
+    platform,
+  );
+  if (safeEnvRoot !== null) {
+    return safeEnvRoot;
+  }
   if (platform === "darwin") {
     return defaultManagedInstallRoot(
       platform,
@@ -8462,6 +9039,7 @@ export function defaultInstallRoot(
 
 /** Commands that parse `--data-dir` themselves instead of the global lift. */
 const OWN_DATA_DIR_COMMANDS = new Set([
+  "auto-update",
   "install",
   "uninstall",
   "upgrade",

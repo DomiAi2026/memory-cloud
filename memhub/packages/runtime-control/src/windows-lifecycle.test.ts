@@ -231,12 +231,17 @@ describe("Windows Task Scheduler service lifecycle", () => {
       }),
     ).rejects.toThrow("runtime_service_label_conflict");
 
-    // Restart calls graceful shutdown first, then schtasks /End, then /Run
+    // Restart calls graceful shutdown first; when task is still running, runs schtasks /End then /Run
     commands.length = 0;
+    let restartChecks = 0;
     await restartUserService(layout, {
       platform: "win32",
       runCommand,
       stopRuntime,
+      inspectWindowsTaskRunning: async () => {
+        restartChecks += 1;
+        return restartChecks === 1;
+      },
     });
     expect(stopRuntime).toHaveBeenCalledTimes(1);
     expect(commands).toEqual([
@@ -244,15 +249,30 @@ describe("Windows Task Scheduler service lifecycle", () => {
       ["schtasks", "/Run", "/TN", plan.service_id],
     ]);
 
-    // Uninstall calls graceful shutdown -> schtasks /End -> /Delete and removes files while preserving dataDir
+    // When task already exited after graceful shutdown, schtasks /End is skipped
     commands.length = 0;
+    await restartUserService(layout, {
+      platform: "win32",
+      runCommand,
+      stopRuntime,
+      inspectWindowsTaskRunning: async () => false,
+    });
+    expect(commands).toEqual([["schtasks", "/Run", "/TN", plan.service_id]]);
+
+    // Uninstall calls graceful shutdown -> schtasks /End (if still running) -> /Delete and removes files while preserving dataDir
+    commands.length = 0;
+    let uninstallChecks = 0;
     const removed = await uninstallUserService(layout, {
       platform: "win32",
       runCommand,
       stopRuntime,
+      inspectWindowsTaskRunning: async () => {
+        uninstallChecks += 1;
+        return uninstallChecks === 1;
+      },
     });
     expect(removed).toBe("removed");
-    expect(stopRuntime).toHaveBeenCalledTimes(2);
+    expect(stopRuntime).toHaveBeenCalledTimes(3);
     expect(commands).toEqual([
       ["schtasks", "/End", "/TN", plan.service_id],
       ["schtasks", "/Delete", "/TN", plan.service_id, "/F"],

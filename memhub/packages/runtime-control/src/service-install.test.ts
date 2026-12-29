@@ -14,8 +14,13 @@ import {
   installUserService,
   parseDisabledOverride,
   parseLaunchctlPlistPath,
+  readSwapRecoveryIntent,
+  recoverInterruptedSwapIfNeeded,
   restartUserService,
+  startUserService,
+  stopUserService,
   uninstallUserService,
+  writeSwapRecoveryIntent,
 } from "./service-install.js";
 import {
   planUserService,
@@ -23,7 +28,12 @@ import {
   priorSystemdDeclarations,
   runtimeInstallLayout,
 } from "./service-plan.js";
-import { claimRuntimeServiceForCli } from "./service-ownership.js";
+import {
+  claimRuntimeServiceForCli,
+  disableRuntimeService,
+  runtimeServiceEnabled,
+} from "./service-ownership.js";
+import { acquireUpgradeLock, releaseUpgradeLock } from "./upgrade-lock.js";
 
 const installManagedService = installUserService;
 
@@ -784,7 +794,8 @@ describe("user service installation", () => {
     expect(endIdx).toBeGreaterThanOrEqual(0);
     expect(deleteIdx).toBeGreaterThan(endIdx);
 
-    // uninstallUserService removes an orphaned managed task even if memcloud.task.xml is gone.
+    // uninstallUserService removes an orphaned managed task even if memcloud.task.xml is gone,
+    // and skips schtasks /End when the task is already stopped.
     const plan = planUserService(layout, { userId: "S-1-5-21-1-2-3-1000" });
     const uninstallCommands: string[][] = [];
     await expect(
@@ -798,10 +809,260 @@ describe("user service installation", () => {
         },
       }),
     ).resolves.toBe("removed");
-    expect(uninstallCommands).toEqual([
+    expect(uninstallCommands).toEqual([...plan.commands.uninstall]);
+
+    // When the task IS still running after stopRuntime, schtasks /End is invoked.
+    const uninstallRunningCommands: string[][] = [];
+    let runningChecks = 0;
+    await expect(
+      uninstallUserService(layout, {
+        platform: "win32",
+        inspectRegistration: async () => "managed" as const,
+        inspectWindowsTaskRunning: async () => {
+          runningChecks += 1;
+          return runningChecks === 1;
+        },
+        inspectWindowsState: async () => ({ code: 1, stdout: "" }),
+        runCommand: async (command: readonly string[]) => {
+          uninstallRunningCommands.push([...command]);
+        },
+      }),
+    ).resolves.toBe("removed");
+    expect(uninstallRunningCommands).toEqual([
       ...plan.commands.stop,
       ...plan.commands.uninstall,
     ]);
+  });
+
+  it("accepts prior plist (without AbandonProcessGroup) and prior systemd unit (without KillMode=process) during stop/start/restart and awaits stopRuntime", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "om-prior-decl-swap-"));
+    const macLayout = runtimeInstallLayout({
+      platform: "darwin",
+      home,
+      installRoot: path.join(home, "mac-runtime"),
+    });
+    const macPlan = planUserService(macLayout, { uid: 501, environment: {} });
+    const preAbandonPlist = macPlan.service_file!.content.replace(
+      "<key>AbandonProcessGroup</key>\n  <true/>\n",
+      "",
+    );
+    expect(preAbandonPlist).not.toBe(macPlan.service_file!.content);
+    await mkdir(path.dirname(macPlan.service_file!.path), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(macPlan.service_file!.path, preAbandonPlist, {
+      mode: 0o600,
+    });
+    const stopRuntimeSpy = vi.fn(async () => "not-running" as const);
+    await stopUserService(macLayout, {
+      uid: 501,
+      platform: "darwin",
+      environment: {},
+      runCommand: async () => undefined,
+      stopRuntime: stopRuntimeSpy,
+    });
+    expect(stopRuntimeSpy).toHaveBeenCalledOnce();
+    await startUserService(macLayout, {
+      uid: 501,
+      platform: "darwin",
+      environment: {},
+      runCommand: async () => undefined,
+    });
+    await restartUserService(macLayout, {
+      uid: 501,
+      platform: "darwin",
+      environment: {},
+      runCommand: async () => undefined,
+    });
+
+    const xdgConfigHome = path.join(home, ".config");
+    const linuxLayout = runtimeInstallLayout({
+      platform: "linux",
+      home,
+      installRoot: path.join(home, "linux-runtime"),
+    });
+    const linuxPlan = planUserService(linuxLayout, {
+      xdgConfigHome,
+      environment: {},
+    });
+    const preKillModeUnit = linuxPlan.service_file!.content.replace(
+      "KillMode=process\n",
+      "",
+    );
+    expect(preKillModeUnit).not.toBe(linuxPlan.service_file!.content);
+    await mkdir(path.dirname(linuxPlan.service_file!.path), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(linuxPlan.service_file!.path, preKillModeUnit, {
+      mode: 0o600,
+    });
+    const linuxStopRuntime = vi.fn(async () => "not-running" as const);
+    await stopUserService(linuxLayout, {
+      platform: "linux",
+      xdgConfigHome,
+      environment: {},
+      runCommand: async () => undefined,
+      stopRuntime: linuxStopRuntime,
+    });
+    expect(linuxStopRuntime).toHaveBeenCalledOnce();
+    await startUserService(linuxLayout, {
+      platform: "linux",
+      xdgConfigHome,
+      environment: {},
+      runCommand: async () => undefined,
+    });
+    await restartUserService(linuxLayout, {
+      platform: "linux",
+      xdgConfigHome,
+      environment: {},
+      runCommand: async () => undefined,
+    });
+  });
+
+  it("recoverInterruptedSwapIfNeeded re-enables service only when swap intent exists and lock is not live", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "om-swap-recover-"));
+    await disableRuntimeService(dataDir);
+    await writeSwapRecoveryIntent(dataDir, {
+      schema_version: 1,
+      created_at: new Date().toISOString(),
+      service_was_enabled: true,
+    });
+
+    // Live lock held -> must NOT recover yet.
+    const lock = await acquireUpgradeLock(dataDir, {
+      pid: process.pid,
+      processIsAlive: () => true,
+    });
+    try {
+      expect(
+        await recoverInterruptedSwapIfNeeded(dataDir, {
+          lockOptions: { processIsAlive: () => true },
+        }),
+      ).toBe(false);
+      expect(await runtimeServiceEnabled(dataDir)).toBe(false);
+      expect(await readSwapRecoveryIntent(dataDir)).not.toBeNull();
+    } finally {
+      await releaseUpgradeLock(lock);
+    }
+
+    // Lock released -> recovers enable marker and clears intent.
+    expect(await recoverInterruptedSwapIfNeeded(dataDir)).toBe(true);
+    expect(await runtimeServiceEnabled(dataDir)).toBe(true);
+    expect(await readSwapRecoveryIntent(dataDir)).toBeNull();
+  });
+
+  it("uninstallUserService removes prior macOS plist without AbandonProcessGroup and prior Linux unit without KillMode=process", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "om-uninstall-prior-"));
+    const installRoot = path.join(home, "runtime", "current");
+    const dataDir = path.join(home, "data");
+    const uid = process.getuid?.() ?? 501;
+
+    // 1. Prior macOS plist lacking AbandonProcessGroup
+    const darwinLayout = runtimeInstallLayout({
+      platform: "darwin",
+      home,
+      installRoot,
+      dataDir,
+    });
+    const darwinPlan = planUserService(darwinLayout, {
+      uid,
+      environment: {},
+    });
+    const priorPlist = priorLaunchAgentDeclarations(darwinLayout, {}).find(
+      (candidate) =>
+        candidate !== darwinPlan.service_file!.content &&
+        !candidate.includes("AbandonProcessGroup") &&
+        candidate.includes("PathState"),
+    );
+    expect(priorPlist).toBeDefined();
+    await mkdir(path.dirname(darwinPlan.service_file!.path), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(darwinPlan.service_file!.path, priorPlist!, {
+      mode: 0o600,
+    });
+    await expect(
+      uninstallUserService(darwinLayout, {
+        platform: "darwin",
+        uid,
+        environment: {},
+        runCommand: async () => undefined,
+      }),
+    ).resolves.toBe("removed");
+    await expect(readFile(darwinPlan.service_file!.path, "utf8")).rejects.toThrow();
+
+    // User-modified macOS plist still fails closed
+    await writeFile(
+      darwinPlan.service_file!.path,
+      `${priorPlist!}\n<!-- user edit -->`,
+      { mode: 0o600 },
+    );
+    await expect(
+      uninstallUserService(darwinLayout, {
+        platform: "darwin",
+        uid,
+        environment: {},
+        runCommand: async () => undefined,
+      }),
+    ).rejects.toThrow("runtime_service_file_modified");
+
+    // 2. Prior Linux systemd unit lacking KillMode=process
+    const xdgConfigHome = path.join(home, ".config");
+    const linuxLayout = runtimeInstallLayout({
+      platform: "linux",
+      home,
+      installRoot,
+      dataDir,
+    });
+    const linuxPlan = planUserService(linuxLayout, {
+      xdgConfigHome,
+      environment: {},
+    });
+    const priorUnit = priorSystemdDeclarations(
+      linuxLayout,
+      xdgConfigHome,
+      {},
+    ).find(
+      (candidate) =>
+        candidate !== linuxPlan.service_file!.content &&
+        !candidate.includes("KillMode=process") &&
+        !candidate.includes("/core/one-memory"),
+    );
+    expect(priorUnit).toBeDefined();
+    await mkdir(path.dirname(linuxPlan.service_file!.path), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(linuxPlan.service_file!.path, priorUnit!, {
+      mode: 0o600,
+    });
+    await expect(
+      uninstallUserService(linuxLayout, {
+        platform: "linux",
+        xdgConfigHome,
+        environment: {},
+        runCommand: async () => undefined,
+      }),
+    ).resolves.toBe("removed");
+    await expect(readFile(linuxPlan.service_file!.path, "utf8")).rejects.toThrow();
+
+    // User-modified Linux unit still fails closed
+    await writeFile(
+      linuxPlan.service_file!.path,
+      `${priorUnit!}\n# user edit\n`,
+      { mode: 0o600 },
+    );
+    await expect(
+      uninstallUserService(linuxLayout, {
+        platform: "linux",
+        xdgConfigHome,
+        environment: {},
+        runCommand: async () => undefined,
+      }),
+    ).rejects.toThrow("runtime_service_file_modified");
   });
 });
 

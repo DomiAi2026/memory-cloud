@@ -11,6 +11,10 @@ import {
   type BackgroundHealth,
   inspectBackgroundHealth,
 } from "./background-health.js";
+import {
+  type AutoUpdaterController,
+  startAutoUpdater,
+} from "./auto-updater.js";
 import { createConnectionControlService } from "./connection-control-service.js";
 import { CoreSupervisor } from "./core-supervisor.js";
 import { DiagnosticLogger, diagnosticError } from "./diagnostic-log.js";
@@ -39,6 +43,7 @@ import {
   createServiceLogCapture,
   type ServiceLogCapture,
 } from "./service-log.js";
+import { recoverInterruptedSwapIfNeeded } from "./service-install.js";
 import {
   appOwnedRuntimeShouldStop,
   disableRuntimeService,
@@ -55,6 +60,7 @@ import {
   runtimeInstallLayout,
 } from "./service-plan.js";
 import { createSourceChangeHandler } from "./source-change-handler.js";
+import { runSwapHelper } from "./swap-helper.js";
 
 declare const __ONE_MEMORY_VERSION__: string;
 declare const __ONE_MEMORY_BUILD_NUMBER__: string;
@@ -1167,12 +1173,15 @@ export async function runRuntimeCli(
   if (arguments_[0] === "status") {
     return printStatus(arguments_.slice(1), environment);
   }
+  if (arguments_[0] === "swap-helper") {
+    return executeSwapHelper(arguments_.slice(1), environment);
+  }
   if (
     arguments_.length > 1 ||
     (arguments_[0] !== undefined && arguments_[0] !== "serve")
   ) {
     process.stderr.write(
-      "Usage: memcloud-runtime [serve|status [--data-dir <absolute-path>]|service-plan --platform <darwin|linux|win32> --home <path> --install-root <path> [--data-dir <absolute-path>] [--uid <number>] [--xdg-config-home <path>] [--port <1024..65535>]]\n",
+      "Usage: memcloud-runtime [serve|status [--data-dir <absolute-path>]|swap-helper --job <absolute-path>|service-plan --platform <darwin|linux|win32> --home <path> --install-root <path> [--data-dir <absolute-path>] [--uid <number>] [--xdg-config-home <path>] [--port <1024..65535>]]\n",
     );
     return 2;
   }
@@ -1185,6 +1194,8 @@ export async function runRuntimeCli(
   ) {
     return 0;
   }
+  // Consume any leftover swap-recovery-intent.json from a prior mid-swap crash.
+  await recoverInterruptedSwapIfNeeded(config.dataDir).catch(() => undefined);
   // Mirror our own stdout/stderr too: with the plist redirect gone, anything the
   // Runtime itself prints would otherwise be lost. Best effort -- a logging
   // problem must never stop the Runtime.
@@ -1218,6 +1229,14 @@ export async function runRuntimeCli(
     }
     const service = await createRuntimeService(config, resolveShutdown);
     await service.start();
+    let autoUpdater: AutoUpdaterController | null = null;
+    try {
+      autoUpdater = await startAutoUpdater({ config, environment }).catch(
+        () => null,
+      );
+    } catch {
+      autoUpdater = null;
+    }
     const appRemoval = new AbortController();
     try {
       await Promise.race([
@@ -1231,6 +1250,7 @@ export async function runRuntimeCli(
         ),
       ]);
     } finally {
+      autoUpdater?.stop();
       appRemoval.abort();
       await service.stop();
     }
@@ -1420,6 +1440,28 @@ function printServicePlan(
   return plan.status === "ready" ? 0 : 4;
 }
 
+async function executeSwapHelper(
+  arguments_: readonly string[],
+  environment: NodeJS.ProcessEnv,
+): Promise<number> {
+  const values = optionValues(arguments_);
+  const jobPath = values?.get("job");
+  const unexpected = [...(values?.keys() ?? [])].some((name) => name !== "job");
+  if (!values || unexpected || !jobPath || !path.isAbsolute(jobPath)) {
+    process.stderr.write("swap-helper requires --job <absolute-path>\n");
+    return 2;
+  }
+  try {
+    const result = await runSwapHelper(jobPath, { environment });
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(
+      `${error instanceof Error ? error.message : "swap_helper_failed"}\n`,
+    );
+    return 1;
+  }
+}
+
 function optionValues(
   arguments_: readonly string[],
 ): Map<string, string> | null {
@@ -1432,6 +1474,7 @@ function optionValues(
     "uid",
     "xdg-config-home",
     "port",
+    "job",
   ]);
   for (let index = 0; index < arguments_.length; index += 2) {
     const key = arguments_[index];

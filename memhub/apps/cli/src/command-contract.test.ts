@@ -88,6 +88,7 @@ const COMMANDS = [
   "install",
   "uninstall",
   "upgrade",
+  "auto-update",
   "delete-data",
   "onboarding",
   "help",
@@ -649,6 +650,7 @@ describe("documented commands", () => {
     "scan-roots": ["list", "add", "remove"],
     write: ["submit", "status"],
     host: ["list", "status", "install", "authorize", "uninstall", "sync"],
+    "auto-update": ["status", "on", "off"],
   };
 
   // `memcloud models remove` parsed and ran for months while `models --help`

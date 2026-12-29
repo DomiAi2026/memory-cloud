@@ -812,6 +812,8 @@ function launchAgentDeclaration(
 <key>ProgramArguments</key><array><string>${xml(layout.nodeCommand)}</string><string>${xml(layout.runtimeEntry)}</string><string>serve</string></array>
 <key>EnvironmentVariables</key><dict>${environmentEntries(layout, xml, serviceFile, environment)}</dict>
 <key>KeepAlive</key><dict><key>PathState</key><dict><key>${xml(runtimeServiceEnableMarkerPath(layout.dataDir))}</key><true/></dict></dict><key>ProcessType</key><string>Interactive</string>
+<key>AbandonProcessGroup</key>
+  <true/>
 ${redirects}</dict></plist>
 `;
 }
@@ -841,6 +843,8 @@ export function priorLaunchAgentDeclarations(
     "LaunchAgents",
     `${serviceId}.plist`,
   );
+  const withoutAbandon = (declaration: string): string =>
+    declaration.replace("<key>AbandonProcessGroup</key>\n  <true/>\n", "");
   const buildShapes = (variant: RuntimeInstallLayout): string[] => {
     const current = launchAgentDeclaration(
       variant,
@@ -865,7 +869,14 @@ export function priorLaunchAgentDeclarations(
 <key>StandardErrorPath</key><string>${xml(path.posix.join(logs, "service-error.log"))}</string>
 </dict></plist>`,
     );
-    return [current, withoutProxy, legacy, withRedirects];
+    return [
+      current,
+      withoutProxy,
+      legacy,
+      withRedirects,
+      withoutAbandon(current),
+      withoutAbandon(withoutProxy),
+    ];
   };
   const shapes = buildShapes(layout);
   const legacyCoreCommand = path.posix.join(
@@ -889,13 +900,15 @@ export function priorSystemdDeclarations(
   environment: NodeJS.ProcessEnv = process.env,
 ): string[] {
   if (layout.platform !== "linux") return [];
+  const withoutKillMode = (unit: string): string =>
+    unit.replace("KillMode=process\n", "");
+  const expand = (unit: string | undefined): string[] =>
+    unit === undefined ? [] : [unit, withoutKillMode(unit)];
   const current = systemdPlan(layout, xdgConfigHome, environment).service_file
     ?.content;
   const withoutProxy = systemdPlan(layout, xdgConfigHome, {}).service_file
     ?.content;
-  const shapes = [current, withoutProxy].filter(
-    (entry): entry is string => entry !== undefined,
-  );
+  const shapes = [...expand(current), ...expand(withoutProxy)];
   const legacyCoreCommand = path.posix.join(
     path.posix.dirname(layout.coreCommand),
     "one-memory",
@@ -911,8 +924,7 @@ export function priorSystemdDeclarations(
       xdgConfigHome,
       {},
     ).service_file?.content;
-    if (legacy) shapes.push(legacy);
-    if (legacyWithoutProxy) shapes.push(legacyWithoutProxy);
+    shapes.push(...expand(legacy), ...expand(legacyWithoutProxy));
   }
   return [...new Set(shapes)];
 }
@@ -980,6 +992,7 @@ Description=Memory Cloud Runtime
 
 [Service]
 Type=simple
+KillMode=process
 UMask=0077
 ExecStart=${systemdWord(layout.nodeCommand)} ${systemdWord(layout.runtimeEntry)} serve
 ${environmentLines(layout, environment)}

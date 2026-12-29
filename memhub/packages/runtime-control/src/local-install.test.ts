@@ -19,9 +19,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyLocalInstall,
   applyLocalUninstall,
+  flipCurrentLinkAtomic,
   planLocalInstall,
   planLocalUninstall,
   rollbackLocalInstall,
+  stageLocalVersion,
   verifyInstalledDistribution,
 } from "./local-install.js";
 
@@ -1052,4 +1054,50 @@ it("does not remove a .cmd shim whose ONE_MEMORY_INSTALL_ROOT targets a differen
   expect(await readFile(foreignShim, "utf8")).toContain(
     "ONE_MEMORY_INSTALL_ROOT",
   );
+});
+
+it("stages a version without moving current and flips atomically via flipCurrentLinkAtomic", async () => {
+  const first = await distribution("1.0.0", { buildNumber: 1 });
+  const second = await distribution("1.1.0", { buildNumber: 2 });
+  const firstPlan = await planLocalInstall({
+    source: first.source,
+    installRoot: first.installRoot,
+    platform: process.platform,
+    arch: process.arch,
+  });
+  await applyLocalInstall(firstPlan);
+  const currentBefore = await readlink(path.join(first.installRoot, "current"));
+
+  const staged = await stageLocalVersion({
+    source: second.source,
+    installRoot: first.installRoot,
+    platform: process.platform,
+    arch: process.arch,
+  });
+  expect(staged.createdVersion).toBe(true);
+  // `current` must not move during staging.
+  expect(await readlink(path.join(first.installRoot, "current"))).toBe(
+    currentBefore,
+  );
+
+  const flipped = await flipCurrentLinkAtomic({
+    installRoot: first.installRoot,
+    targetDirName: staged.versionDirName,
+    platform: process.platform,
+  });
+  expect(flipped.previousDirName).toBe(
+    `1.0.0-b1-${process.platform}-${process.arch}`,
+  );
+  expect(await readlink(path.join(first.installRoot, "current"))).toBe(
+    path.join("versions", staged.versionDirName),
+  );
+
+  // Reject path traversal targets.
+  await expect(
+    flipCurrentLinkAtomic({
+      installRoot: first.installRoot,
+      targetDirName: "../outside",
+      platform: process.platform,
+    }),
+  ).rejects.toThrow("install_target_invalid");
 });

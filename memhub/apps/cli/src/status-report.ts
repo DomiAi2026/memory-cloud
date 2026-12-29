@@ -5,10 +5,13 @@ import type {
   SourceResponse,
 } from "@one-memory/contracts";
 import type {
+  AutoUpdateResult,
   BackgroundHealth,
   RuntimeStatus,
+  SkippedBadVersion,
 } from "@one-memory/runtime-control";
 import { sdkMigrationLogPath } from "@one-memory/runtime-control";
+import { renderConnectorUpdateLines } from "./auto-update-command.js";
 import type { CoreReader, ReadOutcome } from "./core-client.js";
 import {
   type SdkHomeSummary,
@@ -35,6 +38,18 @@ export type Section = { state: SectionState; code?: string } & Record<
   unknown
 >;
 
+export interface ConnectorUpdateSummary {
+  connector_version: string | null;
+  connector_build_number: number | null;
+  auto_update_enabled: boolean;
+  last_checked_at: string | null;
+  available_version: string | null;
+  available_build_number: number | null;
+  last_result: AutoUpdateResult | null;
+  last_error_code: string | null;
+  skipped_bad_version: SkippedBadVersion | null;
+}
+
 export interface StatusDocument {
   schema_version: 1;
   product: string;
@@ -56,6 +71,7 @@ export interface StatusDocument {
     core?: BackgroundHealth["core"];
     broker?: BackgroundHealth["broker"];
   };
+  connector_update?: ConnectorUpdateSummary;
   sections: Record<string, Section>;
   summary: {
     state: "ok" | "partial";
@@ -95,6 +111,7 @@ export async function composeStatusReport(options: {
   background: BackgroundHealth | null;
   reader: CoreReader | null;
   attachFailure?: string;
+  connectorUpdate?: ConnectorUpdateSummary | null;
 }): Promise<StatusDocument> {
   const sections: Record<string, Section> = {};
   if (options.reader === null) {
@@ -168,6 +185,9 @@ export async function composeStatusReport(options: {
         : {}),
     },
     bridge,
+    ...(options.connectorUpdate
+      ? { connector_update: options.connectorUpdate }
+      : {}),
     sections,
     summary: {
       state:
@@ -199,6 +219,9 @@ export function renderStatusText(
       : []),
     `资料空间：${report.data_dir}`,
     `应用连接：${BRIDGE_LABELS[report.bridge.state]}`,
+    ...(report.connector_update
+      ? renderConnectorUpdateLines(report.connector_update)
+      : []),
   ];
   for (const name of SECTION_NAMES) {
     lines.push(

@@ -66,6 +66,9 @@ describe("memcloud short-command contract", () => {
       "memcloud recall",
       "memcloud memories list",
       "memcloud host install",
+      "memcloud auto-update status",
+      "memcloud auto-update on",
+      "memcloud auto-update off",
     ]) {
       expect(flattened).toContain(shortForm);
     }
@@ -126,6 +129,7 @@ describe("memcloud short-command contract", () => {
       "service-uninstall",
       "backup",
       "upgrade",
+      "auto-update",
       "uninstall",
       "delete-data",
       "recall",

@@ -30,5 +30,6 @@ export default defineConfig({
     "fflate",
     "https-proxy-agent",
     "proxy-from-env",
+    "tar",
   ],
 });

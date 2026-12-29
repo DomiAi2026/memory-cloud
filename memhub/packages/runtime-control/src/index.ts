@@ -8,6 +8,59 @@ export {
   isDomainError,
 } from "@one-memory/host-bridge";
 export {
+  AUTO_UPDATE_RESULTS,
+  AUTO_UPDATE_STATE_FILE,
+  type AutoUpdateResult,
+  type AutoUpdateState,
+  autoUpdateStatePath,
+  clampNextCheckAt,
+  clearSkippedBadVersion,
+  defaultAutoUpdateState,
+  isValidBuildNumber,
+  isValidVersionDirName,
+  isValidVersionString,
+  MAX_NEXT_CHECK_AHEAD_MS,
+  PREVIOUS_HEALTHY_FILE,
+  type PreviousHealthyRecord,
+  previousHealthyPath,
+  readAutoUpdateState,
+  readPreviousHealthy,
+  SAFE_ERROR_CODE_RE,
+  SAFE_VERSION_DIR_NAME_RE,
+  SAFE_VERSION_RE,
+  type SkippedBadVersion,
+  sanitizeErrorCode,
+  updateAutoUpdateState,
+  writeAutoUpdateState,
+  writePreviousHealthy,
+} from "./auto-update-state.js";
+export {
+  type AutoUpdateCheckOutcome,
+  type AutoUpdaterController,
+  type AutoUpdaterOptions,
+  type ConnectorStatusReport,
+  type ConnectorUpdatePolicy,
+  type ConnectorUpdateState,
+  type CoreIdleResult,
+  checkCoreIdle,
+  DEFAULT_CHECK_INTERVAL_MAX_MS,
+  DEFAULT_CHECK_INTERVAL_MIN_MS,
+  DEFAULT_INITIAL_JITTER_MIN_MS,
+  DEFAULT_INITIAL_JITTER_SPAN_MS,
+  fetchConnectorUpdatePolicy,
+  isAppManagedRuntime,
+  type LocalBuildInfo,
+  type PolicyFetchResult,
+  reportConnectorStatusOnce,
+  resolveInstallRootFromRuntime,
+  resolveLocalBuildInfo,
+  runAutoUpdateCheckOnce,
+  type SimpleHttpRequest,
+  type SimpleHttpResponse,
+  type StatusReportResult,
+  startAutoUpdater,
+} from "./auto-updater.js";
+export {
   type BackgroundHealth,
   inspectBackgroundHealth,
 } from "./background-health.js";
@@ -131,6 +184,7 @@ export {
   applyLocalUninstall,
   assertDistributionProtocolCompatibility,
   type DistributionManifest,
+  flipCurrentLinkAtomic,
   type LocalInstallPlan,
   type LocalInstallReceipt,
   type LocalUninstallPlan,
@@ -138,6 +192,9 @@ export {
   planLocalInstall,
   planLocalUninstall,
   rollbackLocalInstall,
+  type StagedLocalVersion,
+  stageLocalVersion,
+  versionDirectoryNameFor,
 } from "./local-install.js";
 export { installPackagedRuntime } from "./packaged-runtime-install.js";
 export {
@@ -180,10 +237,12 @@ export {
 } from "./release-contract.js";
 export {
   type AcquiredRuntimeDistribution,
+  acquireLatestRuntimeDistribution,
   acquireRuntimeDistribution,
   type DesktopReleaseArtifact,
   type HttpGet,
   type HttpGetResponse,
+  isForbiddenRawStorageHost,
   type MetadataReleaseArtifact,
   parseRuntimeReleaseManifest,
   type ReleaseArtifact,
@@ -192,10 +251,14 @@ export {
   type RuntimeReleaseArtifact,
   type RuntimeReleaseManifest,
   readReleaseManifestFile,
+  resolveLatestRuntimeRelease,
   resolveRuntimeRelease,
+  resolveWindowsSystemProxy,
   type StatfsAvailable,
   selectRuntimeReleaseArtifact,
+  selectUpgradeRuntimeArtifact,
   sha256File,
+  validateManifestUrl,
 } from "./release-download.js";
 export {
   cleanupRemovedAppOwnership,
@@ -259,14 +322,23 @@ export {
   writeSdkMigrationLog,
 } from "./sdk-migration-log.js";
 export {
+  clearSwapRecoveryIntent,
   inspectWindowsTaskRegistration,
   installUserService,
   parseDisabledOverride,
+  readSwapRecoveryIntent,
+  recoverInterruptedSwapIfNeeded,
   restartUserService,
   type ServiceCommandRunner,
   type ServiceRegistrationInspector,
   type ServiceRegistrationState,
+  SWAP_RECOVERY_INTENT_FILE,
+  type SwapRecoveryIntent,
+  startUserService,
+  stopUserService,
+  swapRecoveryIntentPath,
   uninstallUserService,
+  writeSwapRecoveryIntent,
 } from "./service-install.js";
 export {
   appOwnedRuntimeShouldStop,
@@ -289,6 +361,8 @@ export {
   hourlyIsolationFromEnvironment,
   LEGACY_RUNTIME_SERVICE_ID,
   planUserService,
+  priorLaunchAgentDeclarations,
+  priorSystemdDeclarations,
   resolveDefaultDataDir,
   RUNTIME_SERVICE_ID,
   type RuntimeInstallLayout,
@@ -300,6 +374,18 @@ export {
 } from "./service-plan.js";
 export { createSourceChangeHandler } from "./source-change-handler.js";
 export {
+  PENDING_SWAP_FILE,
+  type PendingSwapJob,
+  pendingSwapJobPath,
+  readAndValidatePendingSwapJob,
+  runSwapHelper,
+  type SwapHelperDependencies,
+  type SwapHelperOutcome,
+  type SwapHelperResult,
+  spawnDetachedSwapHelper,
+  writePendingSwapJob,
+} from "./swap-helper.js";
+export {
   type ApplySyncHookInput,
   hasSyncHookArtifacts,
   loadSyncHookAssets,
@@ -309,3 +395,22 @@ export {
   syncHookInput,
   syncHookPreview,
 } from "./sync-hook.js";
+export {
+  acquireUpgradeLock,
+  DEFAULT_MISSING_OWNER_GRACE_MS,
+  DEFAULT_UPGRADE_LOCK_STALE_TTL_MS,
+  isUpgradeLockHeld,
+  releaseUpgradeLock,
+  UPGRADE_LOCK_DIR_NAME,
+  UpgradeLockBusyError,
+  type UpgradeLockHandle,
+  type UpgradeLockOptions,
+  upgradeLockPath,
+  withUpgradeLock,
+} from "./upgrade-lock.js";
+export {
+  DEFAULT_STAGING_MAX_AGE_MS,
+  gcOldVersions,
+  type VersionGcOptions,
+  type VersionGcResult,
+} from "./version-gc.js";
