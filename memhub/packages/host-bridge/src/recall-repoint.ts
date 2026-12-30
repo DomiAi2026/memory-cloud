@@ -52,8 +52,8 @@ function antigravityEagerDrift(
 ): boolean {
   if (layout.hostId !== "antigravity") return false;
   return (
-    installed.tools?.MemoryCloud_recall?.eager !== true ||
-    installed.tools?.MemoryCloud_write?.eager !== true
+    installed.tools?.MemoryCloud_recall?.eager !== undefined ||
+    installed.tools?.MemoryCloud_write?.eager !== undefined
   );
 }
 
@@ -97,18 +97,29 @@ export async function planRecallRepoint(
       ? installed.env[CLOUD_BASE_URL_KEY] !== expectedCloudUrl
       : installed.discoveryPath === null ||
         !samePath(installed.discoveryPath, wanted);
+  const hasCommandDrift = commandDrift(installed, runtime);
   const eagerDrift = antigravityEagerDrift(layout, installed);
-  if (!discoveryDrift && !commandDrift(installed, runtime) && !eagerDrift)
-    return null;
+  if (!discoveryDrift && !hasCommandDrift && !eagerDrift) return null;
+  let from: string | null;
+  let to: string;
+  if (discoveryDrift) {
+    from =
+      expectedCloudUrl !== null
+        ? (installed.env[CLOUD_BASE_URL_KEY] ?? installed.discoveryPath)
+        : installed.discoveryPath;
+    to = expectedCloudUrl ?? wanted;
+  } else if (hasCommandDrift) {
+    from = installed.command;
+    to = runtime.runtimeCommand;
+  } else {
+    from = "tools.*.eager";
+    to = "clean MCP config";
+  }
   return {
     hostId: layout.hostId,
     hostLabel: layout.hostLabel,
-    from: discoveryDrift
-      ? expectedCloudUrl !== null
-        ? (installed.env[CLOUD_BASE_URL_KEY] ?? installed.discoveryPath)
-        : installed.discoveryPath
-      : installed.command,
-    to: discoveryDrift ? (expectedCloudUrl ?? wanted) : runtime.runtimeCommand,
+    from,
+    to,
     // Takeover, because the entry being replaced is our own: it is the wrong
     // one we wrote. Without it the plan would treat our own entry as someone
     // else's and refuse to touch it.

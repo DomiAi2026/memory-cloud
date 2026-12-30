@@ -659,4 +659,30 @@ describe("origin-bound credentials", () => {
       .headers as Record<string, string>;
     expect(headers.authorization).toBe(`Bearer ${TOKEN}`);
   });
+
+  it("reads client_timeout_seconds from local system-policy.json for active MCP calls", async () => {
+    writeCredentialFile(BASE_URL);
+    writeFileSync(
+      path.join(dataDir, "system-policy.json"),
+      JSON.stringify({
+        schema_version: 1,
+        origin: BASE_URL,
+        client_timeout_seconds: 45,
+        auto_recall_timeout_seconds: 8,
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const fetchMock = stubFetch(() => jsonResponse({ results: [] }));
+    const session = makeSession({
+      baseUrl: BASE_URL,
+      tokenSource: cloudTokenSource,
+      environment: { ONE_MEMORY_DATA_DIR: dataDir },
+    });
+
+    await session.handle(recallCall());
+
+    const headers = (fetchMock.mock.calls[0] as [string, RequestInit])[1]
+      .headers as Record<string, string>;
+    expect(headers["x-memory-client-timeout-ms"]).toBe("45000");
+  });
 });

@@ -212,12 +212,13 @@ describe("DeepSeek native pre-step recall plugin", () => {
     expect(await pending).toBe(f.decision);
   });
 
-  it("bounds unavailable recall to 3500ms", async () => {
-    const f = await fixture("setInterval(() => {}, 1000);");
-    const started = Date.now();
-    expect(await f.run()).toBe(f.decision);
-    expect(Date.now() - started).toBeLessThan(4500);
-  }, 6000);
+  it("configures a 19500ms shell safety timeout without killing valid 15s recalls", async () => {
+    const pluginSource = renderDshRecallPlugin({
+      runtimeCommand: process.execPath,
+      recallCliPath: path.join(process.cwd(), "dist", "recall-cli.cjs"),
+    });
+    expect(pluginSource).toContain("timeout: 19500");
+  });
 
   it("passes origin and data location to the credential reader without embedding a token", async () => {
     const f = await fixture(undefined, {

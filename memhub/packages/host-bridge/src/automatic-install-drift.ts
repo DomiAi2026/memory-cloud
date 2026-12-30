@@ -144,11 +144,13 @@ export async function captureHooksDrift(
               Object.keys(group).some(
                 (key) => key !== "command" && key !== "timeout",
               ) ||
-              (group.timeout !== undefined && group.timeout !== 10)
+              (group.timeout !== undefined &&
+                group.timeout !== 10 &&
+                group.timeout !== 25)
             ) {
               return "modified";
             }
-            if (group.timeout !== 10) stale = true;
+            if (group.timeout !== 25) stale = true;
             continue;
           }
           if (
@@ -169,7 +171,7 @@ export async function captureHooksDrift(
             }
             if (
               hook.type !== "command" ||
-              hook.timeout !== 10 ||
+              (hook.timeout !== 25 && hook.timeout !== 10) ||
               (layout.hostId === "codex"
                 ? hook.additionalContextLimit !== 0
                 : hook.additionalContextLimit !== undefined) ||
@@ -185,6 +187,7 @@ export async function captureHooksDrift(
             ) {
               return "modified";
             }
+            if (hook.timeout !== 25) stale = true;
           }
         }
         const commands = commandValues(hooks[event]).filter((command) =>

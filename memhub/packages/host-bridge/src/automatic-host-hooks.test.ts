@@ -109,7 +109,7 @@ describe("automatic prompt hooks across hosts", () => {
       );
       expect(hook).toBeDefined();
       if (host === "cursor") {
-        expect((hook as { timeout?: number }).timeout).toBe(10);
+        expect((hook as { timeout?: number }).timeout).toBe(25);
         expect(installed.hooks.beforeSubmitPrompt).toBeUndefined();
       }
       queries.length = 0;
@@ -145,6 +145,28 @@ describe("automatic prompt hooks across hosts", () => {
       ).toContain("项目使用深绿色");
       expect(queries).toEqual(["帮我设计页面"]);
       expect(await planSkillSync(layout, runtime)).toBeNull();
+      // Downgrading the managed recall timeout back to legacy 10s must report
+      // stale (upgradable) instead of modified (user-edited).
+      const legacyDoc = JSON.parse(await readFile(hooksPath, "utf8"));
+      if (host === "cursor") {
+        const entry = legacyDoc.hooks[event].find((item: { command?: string }) =>
+          typeof item.command === "string" && namesAutoRecall(item.command, host),
+        );
+        entry.timeout = 10;
+      } else {
+        for (const group of legacyDoc.hooks[event]) {
+          for (const h of group.hooks ?? []) {
+            if (typeof h.command === "string" && namesAutoRecall(h.command, host)) {
+              h.timeout = 10;
+            }
+          }
+        }
+      }
+      await writeFile(hooksPath, `${JSON.stringify(legacyDoc, null, 2)}\n`);
+      const legacySync = await planSkillSync(layout, runtime);
+      expect(legacySync?.drift.state).toBe("stale");
+      expect(legacySync?.requiresConfirmation).toBe(false);
+      await applyRecallInstall(legacySync!.plan);
       await applyRecallUninstall(await planRecallUninstall(layout));
       const restored = JSON.parse(await readFile(hooksPath, "utf8"));
       expect(restored.custom).toBe("preserve");

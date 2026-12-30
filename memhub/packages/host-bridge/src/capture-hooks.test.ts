@@ -65,7 +65,7 @@ describe("capture hooks installed with recall", () => {
     expect(installed.hooks.sessionStart.map((entry) => entry.command)).toEqual([
       autoRecallCommand(layout, runtime(home)),
     ]);
-    expect(installed.hooks.sessionStart[0].timeout).toBe(10);
+    expect(installed.hooks.sessionStart[0].timeout).toBe(25);
     expect(installed.hooks.afterAgentResponse[0].command).toBe(notify);
     await writeFile(
       hooksPath,

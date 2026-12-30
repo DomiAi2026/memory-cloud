@@ -17,6 +17,7 @@ import {
   formatCategoryLabel,
   sanitizeCurrentProject,
 } from "./recall-query.js";
+import { resolveCloudRecallTimeoutMs } from "./system-policy-cache.js";
 
 export interface CloudRecallHit {
   id: string;
@@ -34,7 +35,6 @@ export interface CloudRecallPayload {
 }
 
 export const CLOUD_DEFAULT_LIMIT = 10;
-export const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
 
 // Uses Node 24's built-in fetch() with zero extra proxy dependencies (no undici
 // dep in package.json). HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY are honored
@@ -287,7 +287,7 @@ export async function recallFromCloud(
     "";
   const trigger =
     environment.MEMCLOUD_RECALL_TRIGGER === "hook" ? "hook" : "cli";
-  const timeoutMs = configuredTimeoutMs(environment) ?? DEFAULT_CLOUD_TIMEOUT_MS;
+  const timeoutMs = resolveCloudRecallTimeoutMs(environment, trigger, baseUrl);
 
   const proxied = await tryRecallViaLocalCoreProxy(
     request,

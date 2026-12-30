@@ -108,7 +108,7 @@ describe("Codex automatic recall", () => {
     await runAutoRecall(payload(), lookup, env);
     expect(lookup.mock.calls[0][1]).toMatchObject({
       ...env,
-      MEMCLOUD_TIMEOUT_MS: "3000",
+      MEMCLOUD_TIMEOUT_MS: "15000",
     });
     expect(env.MEMCLOUD_TIMEOUT_MS).toBe("30000");
   });
@@ -210,7 +210,7 @@ describe("Codex automatic recall", () => {
   it("continues within its budget even if the lookup never settles", async () => {
     vi.useFakeTimers();
     const running = runAutoRecall(payload(), () => new Promise(() => {}), {});
-    await vi.advanceTimersByTimeAsync(3300);
+    await vi.advanceTimersByTimeAsync(6600);
     expect(await running).toMatchObject({ outcome: "timeout", hits: 0 });
   });
 

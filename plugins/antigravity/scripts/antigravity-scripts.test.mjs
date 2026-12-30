@@ -34,6 +34,7 @@ describe("Antigravity plugin Windows & cross-platform MJS/CMD launchers", () => 
     assert.deepEqual(mcpConfig.mcpServers.mcp.args, [
       "${PLUGIN_ROOT}/scripts/memory-cloud-mcp.sh",
     ]);
+    assert.equal(mcpConfig.mcpServers.mcp.tools, undefined);
 
     const hooksConfig = JSON.parse(
       fs.readFileSync(path.join(pluginDir, "hooks.json"), "utf8"),
@@ -42,10 +43,13 @@ describe("Antigravity plugin Windows & cross-platform MJS/CMD launchers", () => 
       hooksConfig["memory-cloud"].SessionStart[0].command,
       "./scripts/memory-cloud-hook.sh inject",
     );
+    assert.equal(hooksConfig["memory-cloud"].SessionStart[0].timeout, 25);
+    assert.equal(hooksConfig["memory-cloud"].PreInvocation[0].timeout, 25);
     assert.equal(
       hooksConfig["memory-cloud"].Stop[0].command,
       "./scripts/memory-cloud-hook.sh sync-notify",
     );
+    assert.equal(hooksConfig["memory-cloud"].Stop[0].timeout, 5);
 
     const mcpCmd = fs.readFileSync(
       path.join(import.meta.dirname, "memory-cloud-mcp.cmd"),

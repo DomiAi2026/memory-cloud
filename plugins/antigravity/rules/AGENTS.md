@@ -5,7 +5,7 @@ Memory Cloud gives you persistent cross-app memory alongside automatic context i
 ## Automatic Context vs. On-Demand MCP Tools
 
 - Automatic memory injected in `<memhub_memory_context>` (via `SessionStart` / `PreInvocation` hooks) is already a completed lookup for the current turn. Use relevant items directly without repeating the same query.
-- On-demand MCP tools (eagerly loaded, possibly prefixed with the plugin/server namespace):
+- On-demand MCP tools (possibly prefixed with the plugin/server namespace):
   - `MemoryCloud_recall`: search cross-app memories and project conversations using a concise `query` field (not `question`). Leave `scope` unset unless the user explicitly narrows it.
   - `MemoryCloud_write`: save one concise, durable conclusion in `text`.
   - `MemoryCloud_diagnostic_trace`: inspect recall trace steps only when local diagnostic logging is enabled.

@@ -8,10 +8,10 @@ Official standalone Google Antigravity plugin packaging Memory Cloud's MCP serve
 
 ## What This Plugin Includes
 
-- **MCP Server (`mcp_config.json`)**: Server key `"mcp"` (runtime identifier `memory-cloud_mcp`) launching `bash ${PLUGIN_ROOT}/scripts/memory-cloud-mcp.sh` with `eager: true` on `MemoryCloud_recall` and `MemoryCloud_write` so both tools are available on the first turn without a lazy schema-read round-trip. On Windows, `scripts/memory-cloud-mcp.cmd` wraps `scripts/memory-cloud-mcp.mjs`.
+- **MCP Server (`mcp_config.json`)**: Server key `"mcp"` (runtime identifier `memory-cloud_mcp`) launching `bash ${PLUGIN_ROOT}/scripts/memory-cloud-mcp.sh` without deprecated `eager` tool flags (so Antigravity 2.43+ keeps `MemoryCloud_recall` and `MemoryCloud_write` enabled). On Windows, `scripts/memory-cloud-mcp.cmd` wraps `scripts/memory-cloud-mcp.mjs`.
 - **Lifecycle Hooks (`hooks.json`)**: Top-level `"memory-cloud"` group using Antigravity's flat handler schema:
-  - `SessionStart` (`timeout: 10`): injects initial memory context when `lastUserInput` is present; stays silent (`{}`) when no user prompt is provided so the first `PreInvocation` turn is never double-injected.
-  - `PreInvocation` (`timeout: 10`): dynamically queries relevant memory with sharded per-conversation SHA-256 `(conversationId, initialNumSteps, prompt)` deduplication plus 0-indexed `invocationNum` guard, injecting hits via `injectSteps.systemMessage` (`<memhub_memory_context>`).
+  - `SessionStart` (`timeout: 25`): injects initial memory context when `lastUserInput` is present; stays silent (`{}`) when no user prompt is provided so the first `PreInvocation` turn is never double-injected.
+  - `PreInvocation` (`timeout: 25`): dynamically queries relevant memory with sharded per-conversation SHA-256 `(conversationId, initialNumSteps, prompt)` deduplication plus 0-indexed `invocationNum` guard, injecting hits via `injectSteps.systemMessage` (`<memhub_memory_context>`).
   - `Stop` (`timeout: 5`): when `fullyIdle === true`, stats `transcript_full.jsonl` (falling back to `transcriptPath`) to construct a multi-turn-safe `event_id` and notifies the local `RecallBroker` (`POST /source-changed`) for sub-second incremental session sync.
   - All hooks are strictly fail-open: if Memory Cloud is not installed, `HOME`/`USERPROFILE` is unset, or the runtime is offline, they emit `{}` and exit `0`.
 - **Rules (`rules/AGENTS.md`)**: Compact (< 4 KB) always-on guidance for using automatic context, calling `MemoryCloud_recall` / `MemoryCloud_write`, and keeping receipts truthful.

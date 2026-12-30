@@ -32,7 +32,7 @@ function recall(prompt, cwd, sessionId) {
   try {
     const result = spawnSync(recallCommand, [recallPath, "--inject", ${JSON.stringify(host)}], {
       input: JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt, cwd, session_id: sessionId }),
-      encoding: "utf8", timeout: 3600, maxBuffer: 65536,
+      encoding: "utf8", timeout: 19500, killSignal: "SIGKILL", maxBuffer: 65536,
       stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
       env: Object.assign({}, process.env, recallEnvironment),
     });
@@ -50,7 +50,7 @@ function recallAsync(prompt, cwd, sessionId) {
     let child;
     try {
       child = execFile(recallCommand, [recallPath, "--inject", ${JSON.stringify(host)}], {
-        encoding: "utf8", timeout: 6000, killSignal: "SIGKILL", maxBuffer: 65536,
+        encoding: "utf8", timeout: 19500, killSignal: "SIGKILL", maxBuffer: 65536,
         windowsHide: true, env: Object.assign({}, process.env, recallEnvironment),
       }, (error, stdout) => {
         if (error || !stdout?.trim()) return resolve("");

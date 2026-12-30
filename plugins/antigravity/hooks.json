@@ -4,14 +4,14 @@
       {
         "type": "command",
         "command": "./scripts/memory-cloud-hook.sh inject",
-        "timeout": 10
+        "timeout": 25
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "./scripts/memory-cloud-hook.sh inject",
-        "timeout": 10
+        "timeout": 25
       }
     ],
     "Stop": [

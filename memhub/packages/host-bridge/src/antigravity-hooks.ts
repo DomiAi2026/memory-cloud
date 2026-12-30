@@ -22,7 +22,7 @@ export {
 };
 
 export const ANTIGRAVITY_HOOK_GROUP = "memory-cloud";
-export const RECALL_TIMEOUT_SECONDS = 10;
+export const RECALL_TIMEOUT_SECONDS = 25;
 export const STOP_TIMEOUT_SECONDS = 5;
 export const MANAGED_EVENTS = new Set(["SessionStart", "PreInvocation", "Stop"]);
 export const HANDLER_KEYS = new Set(["type", "command", "timeout"]);

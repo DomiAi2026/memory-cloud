@@ -444,7 +444,8 @@ function mergeCommandHooks(
             isCommand((entry as { command?: unknown }).command, command),
         )
       ) {
-        entries.push({ command, timeout: 10 });
+        const timeout = namesAutoRecall(command, sourceId) ? 25 : 10;
+        entries.push({ command, timeout });
       }
     } else {
       for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -477,13 +478,14 @@ function mergeCommandHooks(
             ),
         )
       ) {
+        const timeout = namesAutoRecall(command, sourceId) ? 25 : 10;
         entries.push({
           matcher: "",
           hooks: [
             {
               type: "command",
               command,
-              timeout: 10,
+              timeout,
               ...(sourceId === "codex" && namesAutoRecall(command)
                 ? { additionalContextLimit: 0 }
                 : {}),

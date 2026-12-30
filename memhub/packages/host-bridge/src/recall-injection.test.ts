@@ -767,7 +767,7 @@ describe("WorkBuddy recall injection hook", () => {
       {
         cloudLookup: async (query, environment) => {
           queries.push(query);
-          expect(environment.MEMCLOUD_TIMEOUT_MS).toBe("2800");
+          expect(environment.MEMCLOUD_TIMEOUT_MS).toBe("6000");
           return {
             exitCode: 0,
             stdout: JSON.stringify({
@@ -791,6 +791,42 @@ describe("WorkBuddy recall injection hook", () => {
     expect(context.match(/<memhub_memory_context>/g)).toHaveLength(1);
     expect(context).not.toContain("<system-reminder>");
     expect(calls).toHaveLength(0);
+  });
+
+  it("reads auto_recall_timeout_seconds from local policy cache for cloud recall and relaxes process budget", async () => {
+    const { env, root } = await fixture();
+    const policyDir = path.join(root, "policy-data");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    await mkdir(policyDir, { recursive: true });
+    await writeFile(
+      path.join(policyDir, "system-policy.json"),
+      JSON.stringify({
+        schema_version: 1,
+        origin: "https://memory.example.test",
+        auto_recall_timeout_seconds: 9,
+      }),
+    );
+    let capturedTimeout: string | undefined;
+    const result = await runRecallInjection(
+      "workbuddy",
+      prompt("帮我查配置", { turn_id: undefined }),
+      {
+        ...env,
+        ONE_MEMORY_DATA_DIR: policyDir,
+        ONE_MEMORY_CLOUD_BASE_URL: "https://memory.example.test",
+      },
+      {
+        cloudLookup: async (_query, environment) => {
+          capturedTimeout = environment.MEMCLOUD_TIMEOUT_MS;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ state: "ok", hits: [] }),
+          };
+        },
+      },
+    );
+    expect(capturedTimeout).toBe("9000");
+    expect(result.outcome).toBe("empty");
   });
 
   it("does not fall back to the local broker after cloud refuses access", async () => {

@@ -859,7 +859,7 @@ export function ncodeLayout(
 
 /** Google Antigravity (App / CLI / IDE / IDE Extensions) shares `~/.gemini/config/`.
  *
- * Writes `mcp_config.json` (with `eager: true` tool loading), `hooks.json`
+ * Writes `mcp_config.json` (without deprecated `eager` tool flags), `hooks.json`
  * (top-level `"memory-cloud"` group, preserving sibling groups), and a
  * same-name `skills/memcloud-recall/SKILL.md` that overrides `~/.agents/skills`
  * so the skill is never loaded twice.
@@ -3160,25 +3160,68 @@ function mergeManagedAntigravityServer(
     }
     preserved[key] = entry;
   }
-  let mergedTools = incoming.tools;
+  let mergedTools: ManagedServer["tools"] | undefined;
   if (
-    incoming.tools &&
     prior.tools &&
     typeof prior.tools === "object" &&
     !Array.isArray(prior.tools)
   ) {
     const priorTools = prior.tools as Record<string, unknown>;
-    const nextTools: Record<string, unknown> = { ...priorTools };
-    for (const [toolName, toolConfig] of Object.entries(incoming.tools)) {
-      const existingTool = priorTools[toolName];
-      nextTools[toolName] =
-        existingTool &&
-        typeof existingTool === "object" &&
-        !Array.isArray(existingTool)
-          ? { ...(existingTool as Record<string, unknown>), ...toolConfig }
-          : { ...toolConfig };
+    const nextTools: Record<string, unknown> = {};
+    for (const [toolName, toolValue] of Object.entries(priorTools)) {
+      const isManagedTool =
+        toolName === "MemoryCloud_recall" || toolName === "MemoryCloud_write";
+      if (
+        isManagedTool &&
+        toolValue &&
+        typeof toolValue === "object" &&
+        !Array.isArray(toolValue)
+      ) {
+        const cleaned: Record<string, unknown> = {};
+        for (const [prop, val] of Object.entries(
+          toolValue as Record<string, unknown>,
+        )) {
+          if (prop === "eager" || prop === "__proto__") continue;
+          Object.defineProperty(cleaned, prop, {
+            value: val,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+        if (Object.keys(cleaned).length > 0) {
+          Object.defineProperty(nextTools, toolName, {
+            value: cleaned,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+      } else if (toolName !== "__proto__") {
+        Object.defineProperty(nextTools, toolName, {
+          value: toolValue,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
-    mergedTools = nextTools as ManagedServer["tools"];
+    if (incoming.tools) {
+      for (const [toolName, toolConfig] of Object.entries(incoming.tools)) {
+        const existingTool = nextTools[toolName];
+        nextTools[toolName] =
+          existingTool &&
+          typeof existingTool === "object" &&
+          !Array.isArray(existingTool)
+            ? { ...(existingTool as Record<string, unknown>), ...toolConfig }
+            : { ...toolConfig };
+      }
+    }
+    if (Object.keys(nextTools).length > 0) {
+      mergedTools = nextTools as ManagedServer["tools"];
+    }
+  } else if (incoming.tools) {
+    mergedTools = incoming.tools;
   }
   return {
     ...preserved,
@@ -3394,14 +3437,6 @@ function managedServer(runtime: RecallRuntime, hostId?: string): ManagedServer {
           },
     ...(hostId === "n-code"
       ? { id: SERVER_NAME, label: "Memory Cloud", transport: "stdio" as const }
-      : {}),
-    ...(hostId === "antigravity"
-      ? {
-          tools: {
-            MemoryCloud_recall: { eager: true },
-            MemoryCloud_write: { eager: true },
-          },
-        }
       : {}),
   };
 }

@@ -81,12 +81,19 @@ async function main() {
     includeCloudConfig: mode === "inject",
   });
 
-  const hookTimeoutMs = mode === "sync-notify" ? 4500 : 8500;
-  const stdinBuffer = await readAllStdin(hookTimeoutMs);
+  const hookTimeoutMs = mode === "sync-notify" ? 4500 : 19500;
+  const deadline = Date.now() + hookTimeoutMs;
+  const stdinBuffer = await readAllStdin(Math.max(100, deadline - Date.now()));
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    emitFailOpen();
+    return;
+  }
   const result = spawnSync(nodeBin, [recallCli, flag, "antigravity"], {
     input: stdinBuffer,
     encoding: "utf8",
-    timeout: hookTimeoutMs,
+    timeout: remainingMs,
+    killSignal: "SIGKILL",
     maxBuffer: 256 * 1024,
     stdio: ["pipe", "pipe", "ignore"],
     env: childEnv,

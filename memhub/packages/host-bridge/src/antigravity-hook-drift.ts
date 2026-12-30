@@ -133,18 +133,21 @@ export async function antigravityHooksDrift(
       event: "SessionStart",
       expected: recall,
       timeout: RECALL_TIMEOUT_SECONDS,
+      legacyTimeouts: [10],
       owns: (value: string) => namesAutoRecall(value, "antigravity"),
     },
     {
       event: "PreInvocation",
       expected: recall,
       timeout: RECALL_TIMEOUT_SECONDS,
+      legacyTimeouts: [10],
       owns: (value: string) => namesAutoRecall(value, "antigravity"),
     },
     {
       event: "Stop",
       expected: stop,
       timeout: STOP_TIMEOUT_SECONDS,
+      legacyTimeouts: [] as readonly number[],
       owns: (value: string) => namesSyncNotify(value, "antigravity"),
     },
   ];
@@ -178,15 +181,23 @@ export async function antigravityHooksDrift(
 
     const commands: string[] = [];
     for (const entry of entries) {
+      const validTimeout =
+        isPlainObject(entry) &&
+        (entry.timeout === spec.timeout ||
+          (typeof entry.timeout === "number" &&
+            spec.legacyTimeouts.includes(entry.timeout)));
       if (
         !isPlainObject(entry) ||
         entry.type !== "command" ||
-        entry.timeout !== spec.timeout ||
+        !validTimeout ||
         typeof entry.command !== "string" ||
         Object.keys(entry).some((key) => !HANDLER_KEYS.has(key)) ||
         !spec.owns(entry.command)
       ) {
         return "modified";
+      }
+      if (entry.timeout !== spec.timeout) {
+        stale = true;
       }
       commands.push(entry.command);
     }

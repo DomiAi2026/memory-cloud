@@ -445,7 +445,7 @@ describe("Antigravity auto-recall protocol and dedupe", () => {
       "antigravity",
     );
     await waitLookup;
-    await vi.advanceTimersByTimeAsync(3300);
+    await vi.advanceTimersByTimeAsync(6600);
     const timedOut = await pending;
     expect(timedOut).toMatchObject({ outcome: "timeout", stdout: "{}\n" });
     vi.useRealTimers();

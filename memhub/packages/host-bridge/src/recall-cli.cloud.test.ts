@@ -111,15 +111,27 @@ describe("recall cli in cloud mode", () => {
     });
   });
 
-  it("sends x-memory-trigger: hook when MEMCLOUD_RECALL_TRIGGER=hook", async () => {
+  it("sends x-memory-trigger: hook when MEMCLOUD_RECALL_TRIGGER=hook and uses auto_recall_timeout_seconds", async () => {
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "memcloud-hook-policy-"));
+    writeFileSync(
+      path.join(dataDir, "system-policy.json"),
+      JSON.stringify({
+        schema_version: 1,
+        origin: BASE_URL,
+        client_timeout_seconds: 45,
+        auto_recall_timeout_seconds: 8,
+      }),
+    );
     const fetchMock = stubFetch(() => jsonResponse({ results: RESULTS }));
 
     await runRecallCli(
       ["发布日"],
       {
         [BASE_URL_KEY]: BASE_URL,
+        ONE_MEMORY_DATA_DIR: dataDir,
         ONE_MEMORY_HOST_ID: "cursor",
         MEMCLOUD_RECALL_TRIGGER: "hook",
+        MEMCLOUD_CLIENT_TIMEOUT_MS: "60000",
       },
       "/Users/someone",
       "/Users/someone",
@@ -129,6 +141,7 @@ describe("recall cli in cloud mode", () => {
     expect(init.headers).toMatchObject({
       "x-memory-host": "cursor",
       "x-memory-trigger": "hook",
+      "x-memory-client-timeout-ms": "8000",
     });
   });
 

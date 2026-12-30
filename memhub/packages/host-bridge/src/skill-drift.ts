@@ -149,13 +149,13 @@ export async function checkSkillDrift(
     const installed = await readInstalledRecallCommand(layout);
     if (
       installed !== null &&
-      (installed.tools?.MemoryCloud_recall?.eager !== true ||
-        installed.tools?.MemoryCloud_write?.eager !== true)
+      (installed.tools?.MemoryCloud_recall?.eager !== undefined ||
+        installed.tools?.MemoryCloud_write?.eager !== undefined)
     ) {
       return {
         ...skill,
         state: "stale",
-        detail: "antigravity MCP tools are missing eager configuration",
+        detail: "antigravity MCP tools still contain deprecated eager configuration",
       };
     }
   }

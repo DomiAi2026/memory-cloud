@@ -42,6 +42,7 @@ import {
   writeDiagnostic,
   writeDiagnosticBestEffort,
 } from "./recall-tags.js";
+import { resolveAutoRecallBudgets } from "./system-policy-cache.js";
 
 export type InjectionOutcome =
   | "injected"
@@ -77,7 +78,6 @@ export interface InjectionOptions {
 }
 
 const PROCESS_BUDGET_MS = 3_200;
-const CLOUD_BUDGET_MS = 2_900;
 const CORE_BUDGET_MS = 2_000;
 const CORE_SEARCH_TIMEOUT_MS = 1_200;
 const DELIVERY_REPORT_BUDGET_MS = 250;
@@ -93,6 +93,13 @@ const DENIED = new Set([
   "host_scope_denied",
 ]);
 
+function hasExplicitCloudUrl(environment: NodeJS.ProcessEnv): boolean {
+  if (environment.ONE_MEMORY_CLOUD_BASE_URL !== undefined) {
+    return Boolean(environment.ONE_MEMORY_CLOUD_BASE_URL.trim());
+  }
+  return Boolean(environment.MEMCLOUD_CLOUD_URL?.trim());
+}
+
 /** Unified broker/cloud injection used by WorkBuddy & direct broker callers. */
 export async function runRecallInjection(
   sourceId: string,
@@ -101,12 +108,19 @@ export async function runRecallInjection(
   options: InjectionOptions = {},
 ): Promise<InjectionResult> {
   const startedAt = options.startedAt ?? Date.now();
-  const processDeadline = startedAt + (options.budgetMs ?? PROCESS_BUDGET_MS);
-  const cloudDeadline = Math.min(processDeadline, startedAt + CLOUD_BUDGET_MS);
-  const coreDeadline = Math.min(processDeadline, startedAt + CORE_BUDGET_MS);
-  const deadline = signalUntil(
-    environment.ONE_MEMORY_CLOUD_BASE_URL ? cloudDeadline : coreDeadline,
+  const hasCloudUrl = hasExplicitCloudUrl(environment);
+  const cloudBudgets = hasCloudUrl
+    ? resolveAutoRecallBudgets(environment, true)
+    : null;
+  const effectiveProcessBudgetMs =
+    options.budgetMs ?? cloudBudgets?.processBudgetMs ?? PROCESS_BUDGET_MS;
+  const processDeadline = startedAt + effectiveProcessBudgetMs;
+  const cloudDeadline = Math.min(
+    processDeadline,
+    startedAt + (cloudBudgets?.raceTimeoutMs ?? PROCESS_BUDGET_MS),
   );
+  const coreDeadline = Math.min(processDeadline, startedAt + CORE_BUDGET_MS);
+  const deadline = signalUntil(hasCloudUrl ? cloudDeadline : coreDeadline);
   // This hook never captures the turn: Core scans the host transcript and the
   // Stop hook only notifies that scan, so each turn is extracted exactly once.
   const counts = { recalled: 0, hits: 0, evidence: 0 };
@@ -193,18 +207,10 @@ export async function runRecallInjection(
           )
         : null;
     const discoveryPath = environment.ONE_MEMORY_BROKER_DISCOVERY;
-    if (query !== null && environment.ONE_MEMORY_CLOUD_BASE_URL) {
+    if (query !== null && hasCloudUrl && cloudBudgets !== null) {
       if (!options.cloudLookup) throw new Error("cloud_lookup_unavailable");
       deadline.throwIfAborted();
-      const parsedCloudTimeout = Number.parseInt(
-        environment.MEMCLOUD_TIMEOUT_MS?.trim() ?? "",
-        10,
-      );
-      const cloudTimeoutMs = String(
-        Number.isFinite(parsedCloudTimeout) && parsedCloudTimeout > 0
-          ? Math.min(parsedCloudTimeout, 2_800)
-          : 2_800,
-      );
+      const cloudTimeoutMs = String(cloudBudgets.lookupTimeoutMs);
       const response = await Promise.race([
         options.cloudLookup(
           query,
@@ -358,7 +364,11 @@ export async function runRecallInjectionProcess(
 ): Promise<void> {
   const environment = options.environment ?? process.env;
   const startedAt = Date.now() - process.uptime() * 1000;
-  const processDeadline = startedAt + PROCESS_BUDGET_MS;
+  const hasCloudUrl = hasExplicitCloudUrl(environment);
+  const effectiveBudgetMs = hasCloudUrl
+    ? resolveAutoRecallBudgets(environment, true).processBudgetMs
+    : PROCESS_BUDGET_MS;
+  const processDeadline = startedAt + effectiveBudgetMs;
   const forceExit = setTimeout(
     () => {
       try {

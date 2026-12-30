@@ -60,7 +60,7 @@ function makeRuntime(
 }
 
 describe("Antigravity installer, hooks, drift and uninstall", () => {
-  it("installs eager MCP tools, skill, and flat named hooks while preserving sibling configs", async () => {
+  it("installs MCP server without deprecated eager flags, skill, and flat named hooks while preserving sibling configs", async () => {
     const root = await makeRoot();
     const configDir = path.join(root, ".gemini", "config");
     await mkdir(configDir, { recursive: true });
@@ -96,11 +96,8 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
     expect(mcp.mcpServers["memory-cloud"]).toMatchObject({
       command: runtime.runtimeCommand,
       args: [runtime.mcpEntryPath],
-      tools: {
-        MemoryCloud_recall: { eager: true },
-        MemoryCloud_write: { eager: true },
-      },
     });
+    expect(mcp.mcpServers["memory-cloud"].tools).toBeUndefined();
 
     const skill = await readFile(
       path.join(configDir, "skills", "memcloud-recall", "SKILL.md"),
@@ -128,14 +125,14 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
       {
         type: "command",
         command: autoRecallCommand(layout, runtime),
-        timeout: 10,
+        timeout: 25,
       },
     ]);
     expect(group.PreInvocation).toEqual([
       {
         type: "command",
         command: autoRecallCommand(layout, runtime),
-        timeout: 10,
+        timeout: 25,
       },
     ]);
     expect(group.Stop).toEqual([
@@ -485,17 +482,18 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
     });
   });
 
-  it("preserves user non-managed mcp_config fields, hashes managed fields canonically, and detects missing eager flags", async () => {
+  it("preserves user non-managed mcp_config fields, strips residual eager flags on upgrade/repoint, and treats legacy timeout 10 as stale", async () => {
     const root = await makeRoot();
     const configDir = path.join(root, ".gemini", "config");
     await mkdir(configDir, { recursive: true });
     const mcpPath = path.join(configDir, "mcp_config.json");
+    const hooksPath = path.join(configDir, "hooks.json");
     const layout = antigravityLayout(configDir);
     const runtime = makeRuntime(root);
 
     await applyRecallInstall(await planRecallInstall(layout, runtime));
 
-    // User adds timeoutSeconds, disabledTools, disabled and reorders keys
+    // User adds timeoutSeconds, disabledTools, disabled, custom non-eager tool props, and reorders keys
     const installed = JSON.parse(await readFile(mcpPath, "utf8")) as {
       mcpServers: { "memory-cloud": Record<string, unknown> };
     };
@@ -504,7 +502,10 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
       disabled: false,
       timeoutSeconds: 45,
       disabledTools: ["MemoryCloud_write"],
-      tools: orig.tools,
+      tools: {
+        MemoryCloud_recall: { eager: true, customFlag: true },
+        MemoryCloud_write: { eager: true },
+      },
       env: Object.fromEntries(
         Object.entries(orig.env as Record<string, string>).reverse(),
       ),
@@ -513,12 +514,13 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
     };
     await writeFile(mcpPath, `${JSON.stringify(installed, null, 2)}\n`);
 
-    // Verification & uninstall MUST NOT fail due to extra user fields or key ordering
-    await verifyRecallInstall(layout);
-    const uninstallPreview = await planRecallUninstall(layout);
-    expect(uninstallPreview.review ?? []).toEqual([]);
+    // Residual eager triggers stale drift & repoint detection (never refused as foreign!)
+    expect((await checkSkillDrift(layout, runtime))?.state).toBe("stale");
+    const repoint = await planRecallRepoint(layout, runtime);
+    expect(repoint).not.toBeNull();
+    expect(repoint?.from).toBe("tools.*.eager");
 
-    // Re-install / upgrade preserves timeoutSeconds, disabledTools, disabled
+    // Re-install / upgrade preserves timeoutSeconds, disabledTools, disabled, and customFlag while stripping eager
     const runtimeV2 = makeRuntime(root, {
       runtimeCommand: "/opt/memhub/v2/node",
       recallCliPath: "/opt/memhub/v2/recall-cli.cjs",
@@ -527,19 +529,55 @@ describe("Antigravity installer, hooks, drift and uninstall", () => {
       await planRecallInstall(layout, runtimeV2, { takeover: true }),
     );
     const upgraded = JSON.parse(await readFile(mcpPath, "utf8")) as {
-      mcpServers: { "memory-cloud": Record<string, unknown> };
+      mcpServers: {
+        "memory-cloud": {
+          timeoutSeconds: number;
+          disabledTools: string[];
+          disabled: boolean;
+          tools?: Record<string, Record<string, unknown>>;
+        };
+      };
     };
     expect(upgraded.mcpServers["memory-cloud"].timeoutSeconds).toBe(45);
     expect(upgraded.mcpServers["memory-cloud"].disabledTools).toEqual([
       "MemoryCloud_write",
     ]);
     expect(upgraded.mcpServers["memory-cloud"].disabled).toBe(false);
+    expect(upgraded.mcpServers["memory-cloud"].tools).toEqual({
+      MemoryCloud_recall: { customFlag: true },
+    });
 
-    // Removing tools.eager triggers stale drift & repoint detection
-    delete upgraded.mcpServers["memory-cloud"].tools;
-    await writeFile(mcpPath, `${JSON.stringify(upgraded, null, 2)}\n`);
-    expect((await checkSkillDrift(layout, runtimeV2))?.state).toBe("stale");
-    expect(await planRecallRepoint(layout, runtimeV2)).not.toBeNull();
+    // Clean config verifies and uninstalls cleanly
+    await verifyRecallInstall(layout);
+    const uninstallPreview = await planRecallUninstall(layout);
+    expect(uninstallPreview.review ?? []).toEqual([]);
+
+    // Legacy hooks timeout: 10 reports stale (upgradable), NOT modified!
+    const hooksDoc = JSON.parse(await readFile(hooksPath, "utf8")) as {
+      "memory-cloud": {
+        SessionStart: Array<{ timeout: number }>;
+        PreInvocation: Array<{ timeout: number }>;
+        Stop: Array<{ timeout: number }>;
+      };
+    };
+    hooksDoc["memory-cloud"].SessionStart[0].timeout = 10;
+    hooksDoc["memory-cloud"].PreInvocation[0].timeout = 10;
+    await writeFile(hooksPath, `${JSON.stringify(hooksDoc, null, 2)}\n`);
+    expect(await captureHooksDrift(layout, runtimeV2)).toBe("stale");
+    await applyRecallInstall(
+      await planRecallInstall(layout, runtimeV2, { takeover: true }),
+    );
+    const refreshedHooks = JSON.parse(await readFile(hooksPath, "utf8")) as {
+      "memory-cloud": {
+        SessionStart: Array<{ timeout: number }>;
+        PreInvocation: Array<{ timeout: number }>;
+        Stop: Array<{ timeout: number }>;
+      };
+    };
+    expect(refreshedHooks["memory-cloud"].SessionStart[0].timeout).toBe(25);
+    expect(refreshedHooks["memory-cloud"].PreInvocation[0].timeout).toBe(25);
+    expect(refreshedHooks["memory-cloud"].Stop[0].timeout).toBe(5);
+    expect(await captureHooksDrift(layout, runtimeV2)).toBe("in_sync");
   });
 
   it("inspectRemnants whitelists journaled v1 commands so upgrade/cloud-switch uninstall is never deadlocked and ignores sibling capture commands", async () => {

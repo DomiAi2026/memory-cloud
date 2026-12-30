@@ -97,7 +97,7 @@ See [docs/mcp-clients.md](docs/mcp-clients.md) for ready-to-paste client configs
 | **Claude Code** | Stdio MCP + Skill + `UserPromptSubmit` / `Stop` / `SubagentStop` hooks | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Cursor** | Stdio MCP + Skill + `beforeSubmitPrompt` / `afterAgentResponse` hooks | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Codex** | TOML MCP + Skill + `SessionStart` / `UserPromptSubmit` / `Stop` hooks | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
-| **Google Antigravity** | Eager MCP + `SessionStart`/`PreInvocation` auto-recall + `Stop` sync | [`plugins/antigravity`](plugins/antigravity/README.md) (`agy plugin install https://github.com/DomiAi2026/memory-cloud/tree/main/plugins/antigravity`) |
+| **Google Antigravity** | Stdio MCP + `SessionStart`/`PreInvocation` auto-recall + `Stop` sync | [`plugins/antigravity`](plugins/antigravity/README.md) (`agy plugin install https://github.com/DomiAi2026/memory-cloud/tree/main/plugins/antigravity`) |
 | **Hermes** | Read-only Python `MemoryProvider` prefetch + MCP + Skill | [`plugins/hermes`](plugins/hermes/README.md) |
 | **OpenCode** | Local MCP + JS capture plugin | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Qwen Code** | JSON MCP + Skill | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |

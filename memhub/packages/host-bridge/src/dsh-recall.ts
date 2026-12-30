@@ -56,7 +56,7 @@ function recall(input, signal) {
     try {
       child = execFile(command, args, {
         env: { ...process.env, ...environment },
-        timeout: 3800,
+        timeout: 19500,
         killSignal: "SIGKILL",
         maxBuffer: 262144,
         encoding: "utf8",

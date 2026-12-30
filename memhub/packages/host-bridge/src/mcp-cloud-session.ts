@@ -18,6 +18,7 @@ import {
 import { MCP_SERVER_VERSION } from "./mcp-version.js";
 import { isAnyPathExcluded } from "./path-exclusions.js";
 import { sanitizeCurrentProject } from "./recall-query.js";
+import { resolveCloudClientTimeoutMs } from "./system-policy-cache.js";
 
 class CloudCallError extends Error {}
 
@@ -35,20 +36,11 @@ interface JsonRpcResponse {
   error?: { code: number; message: string };
 }
 
-const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
-
-// Uses Node 24's built-in fetch() with zero extra proxy dependencies (no undici
-// dep in package.json). HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY are honored
-// when NODE_USE_ENV_PROXY=1 is active (set by default in bin/memcloud and
-// bin/memcloud.cmd).
-
-function resolveCloudTimeoutMs(env?: NodeJS.ProcessEnv): number {
-  const raw = env?.MEMCLOUD_TIMEOUT_MS || env?.MEMCLOUD_CLIENT_TIMEOUT_MS;
-  if (raw) {
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return DEFAULT_CLOUD_TIMEOUT_MS;
+function resolveCloudTimeoutMs(
+  env?: NodeJS.ProcessEnv,
+  expectedOrigin?: string,
+): number {
+  return resolveCloudClientTimeoutMs(env ?? process.env, expectedOrigin);
 }
 
 interface CloudRecallHit {
@@ -170,7 +162,7 @@ export class CloudMcpSession {
     token: string,
   ): Promise<{ hits: CloudRecallHit[] }> {
     const host = this.#environment.ONE_MEMORY_HOST_ID?.trim() || "";
-    const timeoutMs = resolveCloudTimeoutMs(this.#environment);
+    const timeoutMs = resolveCloudTimeoutMs(this.#environment, this.#baseUrl);
     const currentProject =
       this.#workspacePath &&
       !isAnyPathExcluded([this.#workspacePath], { environment: this.#environment })
@@ -240,7 +232,9 @@ export class CloudMcpSession {
         messages: [{ role: "user", content: request.text }],
       }),
       redirect: "error",
-      signal: AbortSignal.timeout(resolveCloudTimeoutMs(this.#environment)),
+      signal: AbortSignal.timeout(
+        resolveCloudTimeoutMs(this.#environment, this.#baseUrl),
+      ),
     });
 
     if (response.status === 401) {

@@ -243,7 +243,7 @@ describe("packaged Codex recall hook", () => {
     const result = await run(f.env);
     expect(result.code).toBe(0);
     expect(result.stdout).toBe("");
-    expect(result.elapsed).toBeLessThan(4000);
+    expect(result.elapsed).toBeLessThan(9500);
     expect(f.calls).toHaveLength(1);
-  });
+  }, 15_000);
 });

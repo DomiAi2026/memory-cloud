@@ -504,7 +504,7 @@ describe("extension runtime transport", () => {
         const options = spawn.mock.calls.find(
           ([, args]) => args[1] === "--inject",
         )![2];
-        expect(options.timeout).toBeLessThanOrEqual(6000);
+        expect(options.timeout).toBe(19500);
         if (options.stdio) {
           expect(options.stdio).toEqual(["pipe", "pipe", "ignore"]);
         }

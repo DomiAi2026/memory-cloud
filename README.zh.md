@@ -97,7 +97,7 @@ docker run -i --rm \
 | **Claude Code** | Stdio MCP + Skill + `UserPromptSubmit` / `Stop` / `SubagentStop` Hook | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Cursor** | Stdio MCP + Skill + `beforeSubmitPrompt` / `afterAgentResponse` Hook | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Codex** | TOML MCP + Skill + `SessionStart` / `UserPromptSubmit` / `Stop` Hook | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
-| **Google Antigravity** | 首轮直连 MCP（`eager: true`）+ `SessionStart`/`PreInvocation` 去重自动召回 + `Stop` 同步 | [`plugins/antigravity`](plugins/antigravity/README.md)（支持直接 `agy plugin install https://github.com/DomiAi2026/memory-cloud/tree/main/plugins/antigravity`） |
+| **Google Antigravity** | Stdio MCP + `SessionStart`/`PreInvocation` 去重自动召回 + `Stop` 同步 | [`plugins/antigravity`](plugins/antigravity/README.md)（支持直接 `agy plugin install https://github.com/DomiAi2026/memory-cloud/tree/main/plugins/antigravity`） |
 | **Hermes** | 原生只读 Python `MemoryProvider` 预取 + MCP + Skill | [`plugins/hermes`](plugins/hermes/README.md) |
 | **OpenCode** | 本地 MCP + JS 实时捕获插件 | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
 | **Qwen Code** | JSON MCP + Skill | [`memhub/packages/host-bridge`](memhub/packages/host-bridge) |
